@@ -219,7 +219,7 @@ jobs:
           - **linux-x64.deb / linux-x64.AppImage**：Linux x86_64 桌面版；Debian 系可选 `.deb`，免安装可选 `.AppImage`。USB 访问需配置本机 udev 权限。
           - **RKDevTool-Next-CLI**：macOS arm64、Windows x64、Linux x64 命令行版。入口已更名为 `rkdevcli`（Windows 为 `rkdevcli.exe`）；升级时请更新脚本和 MCP 启动命令。无需 GUI；烧录需显式启用 `--allow-flash`。
 
-          macOS 包使用 ad-hoc 签名，未经过 Apple 公证；Windows 包尚未配置代码签名，系统可能显示安全提示。Windows USB 通信需要目标 Rockusb 接口使用 WinUSB。
+          macOS 包使用 ad-hoc 签名，未经过 Apple 公证；Windows 包尚未配置代码签名，系统可能显示安全提示。Windows 支持瑞芯微官方 Rockusb 驱动和 WinUSB，无需切换驱动；连接前请先关闭其他烧录工具。
 
           使用与开发板匹配的 Loader 和固件。写入或擦除前备份重要数据。功能、安装和构建说明见仓库 README。
           NOTES

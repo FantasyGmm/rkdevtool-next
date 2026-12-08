@@ -1,4 +1,4 @@
-//! RockUSB's sans-I/O protocol over nusb, with bounded, exact USB transfers.
+//! RockUSB's sans-I/O protocol over nusb or the official Windows driver.
 use crate::model::DeviceInfo;
 use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient};
 use nusb::{DeviceInfo as UsbInfo, Endpoint, Interface};
@@ -15,6 +15,9 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+mod windows_rockusb;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const HANDOFF_WINDOW: Duration = Duration::from_secs(30);
@@ -37,6 +40,12 @@ fn is_rockusb_candidate(class: u8, subclass: u8, protocol: u8) -> bool {
     class == 0xff && (subclass, protocol) != (0x42, 0x01)
 }
 
+#[cfg(windows)]
+pub(super) fn uses_rockusb_driver(usb: &UsbInfo) -> bool {
+    usb.driver()
+        .is_some_and(|driver| driver.eq_ignore_ascii_case("Rockusb"))
+}
+
 pub async fn targets() -> Result<Vec<Target>, String> {
     let devices = rockusb::nusb::devices()
         .await
@@ -52,10 +61,12 @@ pub async fn targets() -> Result<Vec<Target>, String> {
         if has_candidate == Some(false) {
             continue;
         }
-        // WinUSB may omit the interface summary for non-composite devices.
-        // Read descriptors from the hub without claiming an interface.
+        // Rockusb binds the whole device and can lack an interface summary.
+        // Its transport validates the configuration when it opens the pipes.
+        // Other Windows devices still need the descriptor check to exclude ADB.
         #[cfg(target_os = "windows")]
         if has_candidate.is_none()
+            && !uses_rockusb_driver(&usb)
             && let Ok(device) = usb.open().await
             && let Some(config) = device
                 .active_configuration()
@@ -74,12 +85,21 @@ pub async fn targets() -> Result<Vec<Target>, String> {
         // lets a fresh app discover it without probing a real Maskrom's
         // bulk endpoints on every scan. A recently downloaded Loader can
         // also be recognized by a read-only LBA response on the same port.
-        let mode =
-            if usb.usb_version() & 1 != 0 || usb.product_string() == Some("USB download gadget") {
-                "loader"
-            } else {
-                "maskrom"
-            };
+        let is_loader =
+            usb.usb_version() & 1 != 0 || usb.product_string() == Some("USB download gadget");
+        #[cfg(windows)]
+        let is_loader = is_loader
+            || (uses_rockusb_driver(&usb)
+                && usb.product_string().is_none()
+                && usb.get_product_string().await.ok().flatten().as_deref()
+                    == Some("USB download gadget"));
+        let mode = if is_loader { "loader" } else { "maskrom" };
+        let connection = format!("USB · {} · {:?}", port, usb.speed());
+        #[cfg(windows)]
+        let connection = match usb.driver() {
+            Some(driver) => format!("{connection} · {driver}"),
+            None => connection,
+        };
         let info = DeviceInfo {
             id,
             // VID/PID identifies a USB product, not the board's SoC. In
@@ -90,7 +110,7 @@ pub async fn targets() -> Result<Vec<Target>, String> {
             mode: mode.into(),
             vid: "2207".into(),
             pid: format!("{:04x}", usb.product_id()),
-            connection: format!("USB · {} · {:?}", port, usb.speed()),
+            connection,
             capacity: None,
         };
         targets.push(Target { usb, info, port });
@@ -158,12 +178,11 @@ pub async fn detect_handoff(target: &mut Target) {
         PENDING_HANDOFFS.lock().unwrap().remove(&target.port);
         return;
     }
-    let probe = tokio::time::timeout(Duration::from_secs(1), async {
-        let mut session = Session::open(target).await?;
+    let probe = Session::probe(target, Duration::from_secs(1), async |session| {
         session.read(0, &mut [0; 512]).await
     })
     .await;
-    if matches!(probe, Ok(Ok(()))) {
+    if probe.is_ok() {
         mark_loader(target);
     }
 }
@@ -189,8 +208,18 @@ pub async fn resolve(id: &str) -> Result<Target, String> {
 }
 
 pub struct Session {
-    _device: nusb::Device,
     device_id: String,
+    transport: Transport,
+}
+
+enum Transport {
+    Nusb(NusbTransport),
+    #[cfg(windows)]
+    Rockusb(windows_rockusb::RockusbTransport),
+}
+
+struct NusbTransport {
+    _device: nusb::Device,
     interface: Interface,
     input: Endpoint<Bulk, In>,
     output: Endpoint<Bulk, Out>,
@@ -198,7 +227,55 @@ pub struct Session {
 
 impl Session {
     pub async fn open(target: &Target) -> Result<Self, String> {
-        let device = target.usb.open().await.map_err(|e| format!("无法打开 USB 设备：{e}。Windows 请将目标 RockUSB 设备绑定到 WinUSB；关闭其他烧录工具"))?;
+        #[cfg(windows)]
+        if uses_rockusb_driver(&target.usb) {
+            return Self::open_rockusb(target, None).await;
+        }
+        Self::open_nusb(target).await
+    }
+
+    #[cfg(windows)]
+    async fn open_rockusb(target: &Target, deadline: Option<Instant>) -> Result<Self, String> {
+        let transport = windows_rockusb::RockusbTransport::open(target.usb.instance_id(), deadline)
+            .await
+            .map_err(|e| format!("无法通过 Rockusb 驱动打开选中设备：{e}；请关闭其他烧录工具"))?;
+        Ok(Self {
+            device_id: target.info.id.clone(),
+            transport: Transport::Rockusb(transport),
+        })
+    }
+
+    pub(super) async fn probe<T>(
+        target: &Target,
+        timeout: Duration,
+        probe: impl AsyncFnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
+        #[cfg(windows)]
+        if uses_rockusb_driver(&target.usb) {
+            // Give open and all transfers one shared deadline. We await
+            // cancellation and drain before returning to the USB gate owner.
+            let mut session = Self::open_rockusb(target, Some(Instant::now() + timeout)).await?;
+            let result = probe(&mut session).await?;
+            if let Transport::Rockusb(transport) = &mut session.transport {
+                transport.finish_probe();
+            }
+            return Ok((session, result));
+        }
+        tokio::time::timeout(timeout, async {
+            let mut session = Self::open_nusb(target).await?;
+            let result = probe(&mut session).await?;
+            Ok((session, result))
+        })
+        .await
+        .map_err(|_| "USB 设备探测超时".to_string())?
+    }
+
+    async fn open_nusb(target: &Target) -> Result<Self, String> {
+        let device = target.usb.open().await.map_err(|e| {
+            format!(
+                "无法打开 USB 设备：{e}；请关闭其他烧录工具。Windows 支持 Rockusb 或 WinUSB 驱动"
+            )
+        })?;
         // macOS does not automatically select a configuration for every
         // vendor-class device. Select only the descriptor's first configuration.
         if device.active_configuration().is_err() {
@@ -242,11 +319,13 @@ impl Session {
                     .endpoint::<Bulk, Out>(output.address())
                     .map_err(|e| e.to_string())?;
                 return Ok(Self {
-                    _device: device.clone(),
                     device_id: target.info.id.clone(),
-                    interface,
-                    input,
-                    output,
+                    transport: Transport::Nusb(NusbTransport {
+                        _device: device.clone(),
+                        interface,
+                        input,
+                        output,
+                    }),
                 });
             }
         }
@@ -290,18 +369,33 @@ impl Session {
                     if request_type != 0x40 {
                         return Err("不支持的 RockUSB 控制请求".into());
                     }
-                    let control = ControlOut {
-                        control_type: ControlType::Vendor,
-                        recipient: Recipient::Device,
-                        request,
-                        value,
-                        index,
-                        data,
-                    };
-                    self.interface
-                        .control_out(control, TIMEOUT)
-                        .await
-                        .map_err(|e| format!("Loader USB 控制传输失败：{e}"))?;
+                    match &mut self.transport {
+                        Transport::Nusb(transport) => {
+                            let control = ControlOut {
+                                control_type: ControlType::Vendor,
+                                recipient: Recipient::Device,
+                                request,
+                                value,
+                                index,
+                                data,
+                            };
+                            transport
+                                .interface
+                                .control_out(control, TIMEOUT)
+                                .await
+                                .map_err(|e| format!("Loader USB 控制传输失败：{e}"))?;
+                        }
+                        #[cfg(windows)]
+                        Transport::Rockusb(transport) => {
+                            if request != 0x0c || value != 0 {
+                                return Err("不支持的 Rockusb Maskrom 控制请求".into());
+                            }
+                            transport
+                                .control_download(index, data)
+                                .await
+                                .map_err(|e| format!("Loader Rockusb 控制传输失败：{e}"))?;
+                        }
+                    }
                 }
                 UsbStep::Finished(result) => {
                     return result.map_err(|e| format!("RockUSB 协议错误：{e}"));
@@ -311,8 +405,18 @@ impl Session {
     }
 
     async fn bulk_out(&mut self, data: &[u8]) -> Result<(), String> {
-        self.output.submit(Buffer::from(data.to_vec()));
-        let completion = tokio::time::timeout(TIMEOUT, self.output.next_complete())
+        let output = match &mut self.transport {
+            Transport::Nusb(transport) => &mut transport.output,
+            #[cfg(windows)]
+            Transport::Rockusb(transport) => {
+                return transport
+                    .write(data)
+                    .await
+                    .map_err(|e| format!("Rockusb 写入失败：{e}"));
+            }
+        };
+        output.submit(Buffer::from(data.to_vec()));
+        let completion = tokio::time::timeout(TIMEOUT, output.next_complete())
             .await
             .map_err(|_| "USB 写入超时，设备状态未知；请重新连接后恢复烧录".to_string())?;
         let transferred = completion.actual_len;
@@ -338,14 +442,23 @@ impl Session {
         Ok(())
     }
 
-    async fn receive_bulk(&mut self, size: usize) -> Result<Buffer, String> {
-        self.input.submit(Buffer::new(
-            size.next_multiple_of(self.input.max_packet_size()),
-        ));
-        tokio::time::timeout(TIMEOUT, self.input.next_complete())
+    async fn receive_bulk(&mut self, size: usize) -> Result<Vec<u8>, String> {
+        let input = match &mut self.transport {
+            Transport::Nusb(transport) => &mut transport.input,
+            #[cfg(windows)]
+            Transport::Rockusb(transport) => {
+                return transport
+                    .read_packet(size)
+                    .await
+                    .map_err(|e| format!("Rockusb 读取失败：{e}"));
+            }
+        };
+        input.submit(Buffer::new(size.next_multiple_of(input.max_packet_size())));
+        tokio::time::timeout(TIMEOUT, input.next_complete())
             .await
             .map_err(|_| "USB 读取超时，操作已停止；请检查连接".to_string())?
             .into_result()
+            .map(Buffer::into_vec)
             .map_err(|e| format!("USB 读取失败：{e}"))
     }
 

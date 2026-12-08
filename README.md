@@ -49,7 +49,9 @@ xattr -dr com.apple.quarantine "/Applications/RKDevTool Next.app"
 
 这条命令只移除该 App 的下载隔离标记，不关闭系统的门禁。运行后重新打开 App。
 
-**Windows USB 驱动：** 原生后端需要目标 **Rockusb 接口使用 WinUSB**。Rockchip 专有驱动不等同于 WinUSB。修改驱动前记录原驱动，并只选择开发板对应的 USB 接口，避免改动其他设备。
+**Windows USB 驱动：** 当前源码可直接使用瑞芯微官方 **Rockusb** 驱动，已绑定 **WinUSB** 的设备也无需换驱动。先关闭官方 RKDevTool 等可能占用设备的程序，再刷新本工具的设备列表。已发布的 **v0.1.9** 只支持 WinUSB，不包含官方驱动适配。
+
+如果设备列表为空，先在官方 RKDevTool 中确认状态是 **LOADER** 或 **MASKROM**，然后退出官方工具。使用当前源码构建的 Windows CLI，可在 PowerShell 运行 `.\rkdevcli.exe scan` 做只读检查；若能列出设备，请查看 `mode`、`connection`（含驱动服务名）和 `chipModel`。
 
 **Linux USB 权限：** 如果普通用户能启动应用但无法访问开发板，请用发行版的 udev 规则授权目标 Rockusb 设备。安装包不会自动修改 USB 权限，不建议用 root 运行应用。
 

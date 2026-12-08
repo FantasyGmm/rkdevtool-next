@@ -56,11 +56,15 @@ async fn probe_targets(targets: Vec<usb::Target>) -> Result<Vec<DeviceInfo>, Str
             // These values enrich the device list; unsupported metadata
             // commands should not hide the device or hold the scan gate for
             // a regular transfer timeout. Drop the session on a failed read.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                let mut session = usb::Session::open(&target).await?;
-                target.info.capacity = Some(session.capacity().await? * 512);
-                session.describe_chip(&mut target).await
-            })
+            let selected = target.clone();
+            let _ = usb::Session::probe(
+                &selected,
+                std::time::Duration::from_secs(1),
+                async |session| {
+                    target.info.capacity = Some(session.capacity().await? * 512);
+                    session.describe_chip(&mut target).await
+                },
+            )
             .await;
         }
         devices.push(target.info);

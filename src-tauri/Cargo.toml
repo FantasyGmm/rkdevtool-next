@@ -9,7 +9,7 @@ license = "GPL-3.0-only"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:objc2-app-kit", "dep:windows-sys"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:objc2-app-kit", "windows-sys/Win32_UI_WindowsAndMessaging"]
 headless-cli = ["maintenance-cli", "tokio/signal"]
 maintenance-cli = ["dep:crc32fast"]
 
@@ -41,7 +41,7 @@ tauri-plugin-dialog = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-nusb = { version = "0.2.1", features = ["tokio"] }
+nusb = { version = "0.2.8", features = ["tokio"] }
 rockusb = { version = "=0.4.0", features = ["nusb"] }
 rockfile = "=0.1.2"
 uuid = { version = "1", features = ["v4"] }
@@ -64,4 +64,11 @@ crc32fast = { version = "1", optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPanel", "NSSavePanel", "NSWindow"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

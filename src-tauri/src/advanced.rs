@@ -82,12 +82,40 @@ pub(crate) fn storage_index(storage: &str) -> Result<StorageIndex, String> {
     }
 }
 
-async fn loader_session(device_id: &str) -> Result<usb::Session, String> {
+async fn resolve_loader_session(device_id: &str) -> Result<usb::Session, String> {
     let target = usb::resolve(device_id).await?;
+    open_loader_session(&target).await
+}
+
+pub(crate) async fn open_loader_session(target: &usb::Target) -> Result<usb::Session, String> {
     if target.info.mode != "loader" {
         return Err("此操作需要 Loader 模式；请先下载适配设备的 Loader".into());
     }
-    usb::Session::open(&target).await
+    usb::Session::open(target).await
+}
+
+pub(crate) async fn read_flash_info(session: &mut usb::Session) -> Result<QueryReport, String> {
+    let info = session.flash_info().await?;
+    Ok(report(
+        "Flash 信息",
+        vec![
+            ("容量", format_capacity(info.size())),
+            ("扇区数（512 字节）", info.sectors().to_string()),
+            ("块大小（扇区）", info.block_size_sectors().to_string()),
+            ("原始响应", hex(info.inner())),
+        ],
+    ))
+}
+
+pub(crate) async fn read_chip_info(session: &mut usb::Session) -> Result<QueryReport, String> {
+    let chip = session.chip_info().await?;
+    let data = chip.inner();
+    let raw = hex(data);
+    let value = match usb::chip_model(data) {
+        Some(model) => format!("{raw} | {model}"),
+        None => raw,
+    };
+    Ok(report("芯片信息", vec![("Chip ID", value)]))
 }
 
 #[cfg(feature = "desktop")]
@@ -114,7 +142,7 @@ pub async fn read_query(
     if backend.is_busy() {
         return Err("设备任务运行中，暂不能查询设备".into());
     }
-    let mut session = loader_session(device_id).await?;
+    let mut session = resolve_loader_session(device_id).await?;
     match query {
         "flashId" => {
             let id = session.execute(operation::flash_id()).await?;
@@ -122,28 +150,8 @@ pub async fn read_query(
             // in rockusb 0.4. Debug preserves all five returned numeric bytes.
             Ok(report("Flash ID", vec![("设备响应", format!("{id:?}"))]))
         }
-        "flashInfo" => {
-            let info = session.flash_info().await?;
-            Ok(report(
-                "Flash 信息",
-                vec![
-                    ("容量", format_capacity(info.size())),
-                    ("扇区数（512 字节）", info.sectors().to_string()),
-                    ("块大小（扇区）", info.block_size_sectors().to_string()),
-                    ("原始响应", hex(info.inner())),
-                ],
-            ))
-        }
-        "chipInfo" => {
-            let chip = session.chip_info().await?;
-            let data = chip.inner();
-            let raw = hex(data);
-            let value = match usb::chip_model(data) {
-                Some(model) => format!("{raw} | {model}"),
-                None => raw,
-            };
-            Ok(report("芯片信息", vec![("Chip ID", value)]))
-        }
+        "flashInfo" => read_flash_info(&mut session).await,
+        "chipInfo" => read_chip_info(&mut session).await,
         "capability" => {
             let cap = session.execute(operation::capability()).await?;
             Ok(report(
@@ -223,7 +231,7 @@ pub async fn switch_medium(
     device_id: &str,
     requested: StorageIndex,
 ) -> Result<QueryReport, String> {
-    let mut session = loader_session(device_id).await?;
+    let mut session = resolve_loader_session(device_id).await?;
     session
         .execute(operation::switch_storage(requested))
         .await

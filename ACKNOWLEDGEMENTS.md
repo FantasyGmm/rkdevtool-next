@@ -9,7 +9,8 @@
 ## 核心开源组件
 
 - **[Collabora / rockchiprs](https://github.com/collabora/rockchiprs)**：`rockusb` 提供 RockUSB 协议实现，`rockfile` 提供 Rockchip 文件格式支持。
-- **[nusb](https://github.com/kevinmehall/nusb)**：原生 USB 枚举和传输。
+- **[nusb](https://github.com/kevinmehall/nusb)**：原生 USB 枚举，以及 macOS、Linux 和 Windows WinUSB 传输。
+- **[Feng Chang / rockusb-driver](https://github.com/chang196700/rkdeveloptool-rs/tree/9033384034f9be361815de9e49b032b438129d81/crates/rockusb-driver)**：Windows 官方 Rockusb 驱动的管道访问和 Maskrom 控制传输实现。
 - **[Tauri](https://github.com/tauri-apps/tauri)**：桌面应用、系统对话框及跨平台打包。
 - **[React](https://github.com/facebook/react)、[Vite](https://github.com/vitejs/vite)、[TypeScript](https://github.com/microsoft/TypeScript)**：界面和前端开发工具。
 - **[Lucide](https://github.com/lucide-icons/lucide)**：界面功能图标。

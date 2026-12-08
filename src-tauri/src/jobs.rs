@@ -816,18 +816,13 @@ impl Prepared {
                     );
                     last_seen = Some(description.clone());
                 }
-                // Bound each attempt, not regular Loader commands. Dropping a
-                // timed-out probe also drops its claim and pending transfers.
-                let probe = tokio::time::timeout(
+                // Bound each attempt, not the Loader commands after handoff.
+                let probe = Session::probe(
+                    &target,
                     Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())),
-                    async {
-                        let mut session = Session::open(&target).await?;
-                        let capacity = session.capacity().await?;
-                        Ok::<_, String>((session, capacity))
-                    },
+                    async |session| session.capacity().await,
                 )
-                .await
-                .unwrap_or_else(|_| Err("读取 Loader 容量超时".into()));
+                .await;
                 match probe {
                     Ok((session, capacity)) => {
                         report.check()?;

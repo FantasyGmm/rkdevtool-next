@@ -147,29 +147,21 @@ jobs:
           binary="src-tauri/target/$BUILD_TARGET/release/$CLI_BINARY"
           [[ "$("$binary" --version | tr -d '\r')" == "rkdevcli $version" ]]
           "$binary" serve --help
-      - name: Package macOS or Linux CLI
-        if: runner.os != 'Windows'
+      - name: Collect CLI for download
         env:
           BUILD_TARGET: ${{ matrix.target }}
           CLI_BINARY: ${{ matrix.binary }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          version="$(node -p 'require("./package.json").version')"
           mkdir -p release
-          tar -czf "release/RKDevTool-Next-CLI_${version}_${PLATFORM}.tar.gz" \
-            -C "src-tauri/target/$BUILD_TARGET/release" "$CLI_BINARY"
-      - name: Package Windows CLI
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          BUILD_TARGET: ${{ matrix.target }}
-          CLI_BINARY: ${{ matrix.binary }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          $version = node -p 'require("./package.json").version'
-          New-Item -ItemType Directory -Force release | Out-Null
-          Compress-Archive -LiteralPath "src-tauri/target/$env:BUILD_TARGET/release/$env:CLI_BINARY" `
-            -DestinationPath "release/RKDevTool-Next-CLI_${version}_$env:PLATFORM.zip"
+          binary_dir="src-tauri/target/$BUILD_TARGET/release"
+          if [[ "$PLATFORM" == windows-x64 ]]; then
+            # Actions already wraps the artifact in a ZIP.
+            cp "$binary_dir/$CLI_BINARY" release/
+          else
+            version="$(node -p 'require("./package.json").version')"
+            tar -czf "release/RKDevTool-Next-CLI_${version}_${PLATFORM}.tar.gz" -C "$binary_dir" "$CLI_BINARY"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: RKDevTool-Next-CLI-${{ matrix.platform }}
@@ -200,6 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
+          zip -j "release/RKDevTool-Next-CLI_${version}_windows-x64.zip" release/rkdevcli.exe
           assets=(
             "release/RKDevTool-Next_${version}_macos-arm64.dmg"
             "release/RKDevTool-Next_${version}_windows-x64-setup.exe"
@@ -219,7 +212,7 @@ jobs:
           - **linux-x64.deb / linux-x64.AppImage**：Linux x86_64 桌面版；Debian 系可选 `.deb`，免安装可选 `.AppImage`。USB 访问需配置本机 udev 权限。
           - **RKDevTool-Next-CLI**：macOS arm64、Windows x64、Linux x64 命令行版。入口已更名为 `rkdevcli`（Windows 为 `rkdevcli.exe`）；升级时请更新脚本和 MCP 启动命令。无需 GUI；烧录需显式启用 `--allow-flash`。
 
-          macOS 包使用 ad-hoc 签名，未经过 Apple 公证；Windows 包尚未配置代码签名，系统可能显示安全提示。Windows USB 通信需要目标 Rockusb 接口使用 WinUSB。
+          macOS 包使用 ad-hoc 签名，未经过 Apple 公证；Windows 包尚未配置代码签名，系统可能显示安全提示。Windows 支持瑞芯微官方 Rockusb 驱动和 WinUSB，无需切换驱动；连接前请先关闭其他烧录工具。
 
           使用与开发板匹配的 Loader 和固件。写入或擦除前备份重要数据。功能、安装和构建说明见仓库 README。
           NOTES

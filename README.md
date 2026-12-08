@@ -49,7 +49,9 @@ xattr -dr com.apple.quarantine "/Applications/RKDevTool Next.app"
 
 这条命令只移除该 App 的下载隔离标记，不关闭系统的门禁。运行后重新打开 App。
 
-**Windows USB 驱动：** 原生后端需要目标 **Rockusb 接口使用 WinUSB**。Rockchip 专有驱动不等同于 WinUSB。修改驱动前记录原驱动，并只选择开发板对应的 USB 接口，避免改动其他设备。
+**Windows USB 驱动：** 当前源码可直接使用瑞芯微官方 **Rockusb** 驱动，已绑定 **WinUSB** 的设备也无需换驱动。先关闭官方 RKDevTool 等可能占用设备的程序，再刷新本工具的设备列表。已发布的 **v0.1.9** 只支持 WinUSB，不包含官方驱动适配。
+
+如果设备列表为空，先在官方 RKDevTool 中确认状态是 **LOADER** 或 **MASKROM**，然后退出官方工具。使用当前源码构建的 Windows CLI，可在 PowerShell 运行 `.\rkdevcli.exe scan` 做只读检查；若能列出设备，请查看 `mode`、`connection`（含驱动服务名）和 `chipModel`。
 
 **Linux USB 权限：** 如果普通用户能启动应用但无法访问开发板，请用发行版的 udev 规则授权目标 Rockusb 设备。安装包不会自动修改 USB 权限，不建议用 root 运行应用。
 
@@ -87,6 +89,15 @@ mkdir -p ./output
 ```
 
 `scan` 将设备列表输出为 JSON。`inspect` 不访问 USB，将 RKFW/RKAF、RAW、MiniLoader 或 ZIP/gzip/xz/bzip2 中可用的镜像信息输出为 JSON。`unpack` 只解包 RKFW/RKAF：在已存在的 `./output` 下新建子目录，不覆盖文件，并输出新目录路径。
+
+只连接一台 **Loader** 模式的 RockUSB 设备，关闭其他可能占用 USB 的工具后，可以直接读取芯片或 Flash 信息，无需先运行 `scan`：
+
+```bash
+./rkdevcli chip-info
+./rkdevcli flash-info
+```
+
+`chip-info` 返回原始 Chip ID 和可识别的型号；`flash-info` 返回容量、扇区数、块大小和原始响应。各自只发送对应的只读查询，输出与桌面「高级工具」相同的报告（JSON）；失败时直接显示错误，不重试。
 
 从 v0.1.9 升级时，将脚本、快捷方式和 MCP 启动命令里的 `rkdevtool-next-cli` 改为 `rkdevcli`。命令参数和已生成的 MCP 客户端配置不变。
 

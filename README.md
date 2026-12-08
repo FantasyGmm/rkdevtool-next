@@ -37,7 +37,7 @@ RKDevTool Next 是社区维护的跨平台 Rockchip 烧录工具，使用 **Taur
 | --- | --- | --- |
 | macOS Apple Silicon（M 系列，macOS 11+） | `RKDevTool-Next_*_macos-arm64.dmg` | 打开 DMG，将 RKDevTool Next 拖入「应用程序」 |
 | Windows x64（Windows 10 / 11） | `RKDevTool-Next_*_windows-x64-setup.exe` | 运行安装程序；按提示安装 WebView2 运行时 |
-| Linux x86_64（v0.1.9 之后的新版本） | `RKDevTool-Next_*_linux-x64.deb` / `.AppImage` | Debian 系用 `sudo apt install ./<文件名>.deb`；AppImage 添加执行权限后直接运行 |
+| Linux x86_64（v0.2.0 起） | `RKDevTool-Next_*_linux-x64.deb` / `.AppImage` | Debian 系用 `sudo apt install ./<文件名>.deb`；AppImage 添加执行权限后直接运行 |
 
 macOS 使用无需证书的 ad-hoc 本地签名，未配置 Apple Developer 签名或公证；Windows 安装包未配置代码签名。系统可能显示安全提示，请确认安装包来自本仓库的 Release。
 
@@ -49,9 +49,9 @@ xattr -dr com.apple.quarantine "/Applications/RKDevTool Next.app"
 
 这条命令只移除该 App 的下载隔离标记，不关闭系统的门禁。运行后重新打开 App。
 
-**Windows USB 驱动：** 当前源码可直接使用瑞芯微官方 **Rockusb** 驱动，已绑定 **WinUSB** 的设备也无需换驱动。先关闭官方 RKDevTool 等可能占用设备的程序，再刷新本工具的设备列表。已发布的 **v0.1.9** 只支持 WinUSB，不包含官方驱动适配。
+**Windows USB 驱动：** 从 v0.2.0 起可直接使用瑞芯微官方 **Rockusb** 驱动，已绑定 **WinUSB** 的设备也无需换驱动。先关闭官方 RKDevTool 等可能占用设备的程序，再刷新本工具的设备列表。v0.1.9 仅支持 WinUSB。
 
-如果设备列表为空，先在官方 RKDevTool 中确认状态是 **LOADER** 或 **MASKROM**，然后退出官方工具。使用当前源码构建的 Windows CLI，可在 PowerShell 运行 `.\rkdevcli.exe scan` 做只读检查；若能列出设备，请查看 `mode`、`connection`（含驱动服务名）和 `chipModel`。
+如果设备列表为空，先在官方 RKDevTool 中确认状态是 **LOADER** 或 **MASKROM**，然后退出官方工具。解压 Windows CLI 后，可在 PowerShell 运行 `.\rkdevcli.exe scan` 做只读检查；若能列出设备，请查看 `mode`、`connection`（含驱动服务名）和 `chipModel`。
 
 **Linux USB 权限：** 如果普通用户能启动应用但无法访问开发板，请用发行版的 udev 规则授权目标 Rockusb 设备。安装包不会自动修改 USB 权限，不建议用 root 运行应用。
 
@@ -181,7 +181,7 @@ cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
 - 分区管理以 **GPT 主表** 为基础，只读取首 34 个扇区，不校验备份 GPT；不猜测未知分区表或烧录地址。操作前核对布局，避免在外部工具改表后沿用旧列表。
 - 压缩文件支持 ZIP / gzip / xz / bzip2；不支持 7z、zstd、tar。
 - USB3 切换、清空序列号、安全模式检测和设备串口日志暂未开放。
-- Windows 的构建与打包由 CI 完成，真机 USB 通信仍需在对应 Windows 电脑和板卡上验证。当前 macOS 真机调试使用 RK3576；其他板卡请以实际兼容性为准。
+- Windows 使用瑞芯微官方驱动在 RK3308 Loader 上验证了设备扫描、芯片信息、Flash 容量和 GPT 读取；本次真机验证不含烧录或擦除。macOS 真机调试使用 RK3576。
 
 ## 独立维护命令（实验性）
 
@@ -251,8 +251,8 @@ src-tauri/tauri.conf.json
 
 ```bash
 npm run check:version
-git tag v0.1.9
-git push origin main v0.1.9
+git tag v0.2.0
+git push origin main v0.2.0
 ```
 
 工作流使用仓库内置的 `GITHUB_TOKEN` 发布，无需额外保存 GitHub PAT、Apple 证书或签名密钥。构建不连接开发板，也不执行烧录或擦除。

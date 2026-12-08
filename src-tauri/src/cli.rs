@@ -1,6 +1,6 @@
 mod flash;
 
-use crate::{archive, firmware, maintenance, mcp, usb};
+use crate::{advanced, archive, firmware, maintenance, mcp, usb};
 use std::{
     ffi::OsString,
     fs::File,
@@ -15,6 +15,8 @@ use std::{
 
 const HELP: &str = "rkdevcli [--help | --version]
   scan                          List RockUSB devices as JSON
+  chip-info                     Read Loader chip information as JSON
+  flash-info                    Read Loader flash information as JSON
   inspect FILE                  Inspect a firmware image or archive as JSON
   unpack FILE OUTPUT_DIR        Extract RKFW/RKAF into a new child directory
   flash FILE --device ID --allow-flash [--start-sector LBA | --partition NAME] [--reboot]
@@ -43,6 +45,36 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             if positional::<0>(args, "scan", "List RockUSB devices as JSON.")?.is_some() {
                 run_async(async {
                     print_json(&crate::probe_targets(usb::targets().await?).await?)
+                })?;
+            }
+            Ok(())
+        }
+        Some("chip-info") => {
+            if positional::<0>(
+                args,
+                "chip-info",
+                "Read the Chip ID and recognized model as JSON. Connect exactly one RockUSB device in Loader mode.",
+            )?
+            .is_some()
+            {
+                run_async(async {
+                    let mut session = single_loader_session().await?;
+                    print_json(&advanced::read_chip_info(&mut session).await?)
+                })?;
+            }
+            Ok(())
+        }
+        Some("flash-info") => {
+            if positional::<0>(
+                args,
+                "flash-info",
+                "Read flash geometry and raw response as JSON. Connect exactly one RockUSB device in Loader mode.",
+            )?
+            .is_some()
+            {
+                run_async(async {
+                    let mut session = single_loader_session().await?;
+                    print_json(&advanced::read_flash_info(&mut session).await?)
                 })?;
             }
             Ok(())
@@ -139,6 +171,17 @@ fn run_async<T>(future: impl Future<Output = Result<T, String>>) -> Result<T, St
         .build()
         .map_err(|e| format!("Cannot initialize the runtime: {e}"))?
         .block_on(future)
+}
+
+async fn single_loader_session() -> Result<usb::Session, String> {
+    let targets = usb::targets().await?;
+    let [target] = targets.as_slice() else {
+        return Err(format!(
+            "Connect exactly one RockUSB device (found {})",
+            targets.len()
+        ));
+    };
+    advanced::open_loader_session(target).await
 }
 
 fn input_file(path: &str) -> Result<(), String> {

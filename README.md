@@ -90,6 +90,15 @@ mkdir -p ./output
 
 `scan` 将设备列表输出为 JSON。`inspect` 不访问 USB，将 RKFW/RKAF、RAW、MiniLoader 或 ZIP/gzip/xz/bzip2 中可用的镜像信息输出为 JSON。`unpack` 只解包 RKFW/RKAF：在已存在的 `./output` 下新建子目录，不覆盖文件，并输出新目录路径。
 
+只连接一台 **Loader** 模式的 RockUSB 设备，关闭其他可能占用 USB 的工具后，可以直接读取芯片或 Flash 信息，无需先运行 `scan`：
+
+```bash
+./rkdevcli chip-info
+./rkdevcli flash-info
+```
+
+`chip-info` 返回原始 Chip ID 和可识别的型号；`flash-info` 返回容量、扇区数、块大小和原始响应。各自只发送对应的只读查询，输出与桌面「高级工具」相同的报告（JSON）；失败时直接显示错误，不重试。
+
 从 v0.1.9 升级时，将脚本、快捷方式和 MCP 启动命令里的 `rkdevtool-next-cli` 改为 `rkdevcli`。命令参数和已生成的 MCP 客户端配置不变。
 
 烧录前，退出桌面应用和其他烧录工具，从 `scan` 输出取目标设备的 `id`。核对设备与固件并备份后，显式加 `--allow-flash`：

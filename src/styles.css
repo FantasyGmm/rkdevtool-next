@@ -179,6 +179,22 @@ svg {
   justify-content: flex-end;
   gap: 6px;
 }
+.update-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.update-notice:hover {
+  border-color: var(--accent);
+}
 .preview-label {
   color: var(--muted);
   font-size: 13px;
@@ -1282,6 +1298,60 @@ tr:last-child td {
   margin-top: 4px;
   color: var(--muted);
   font-size: 13px;
+}
+.update-settings {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.update-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.update-heading h3 {
+  margin-bottom: 3px;
+}
+.update-heading p,
+.update-note {
+  color: var(--muted);
+}
+.update-settings > .update-note {
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.update-path {
+  color: var(--ink);
+  user-select: text;
+}
+.update-status:not(:empty),
+.update-actions,
+.update-progress {
+  margin-top: 8px;
+}
+.update-settings .field-error {
+  margin: 8px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.update-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.update-progress progress {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
 }
 .mcp-settings {
   border-top: 1px solid var(--line);

@@ -69,6 +69,18 @@ export interface RuntimeInfo {
   backend: string;
 }
 
+export interface AppUpdate {
+  version: string;
+  filename: string;
+  revealOnly: boolean;
+  canInstall: boolean;
+}
+
+export interface AppUpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
 export type McpFlashApproval = "required" | "automatic" | "unattended";
 
 export interface McpSettingsDraft {

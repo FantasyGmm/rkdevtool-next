@@ -160,7 +160,8 @@ jobs:
             cp "$binary_dir/$CLI_BINARY" release/
           else
             version="$(node -p 'require("./package.json").version')"
-            tar -czf "release/RKDevTool-Next-CLI_${version}_${PLATFORM}.tar.gz" -C "$binary_dir" "$CLI_BINARY"
+            # The self-installer accepts exactly one regular file, without PAX or AppleDouble entries.
+            COPYFILE_DISABLE=1 tar --format=ustar -czf "release/RKDevTool-Next-CLI_${version}_${PLATFORM}.tar.gz" -C "$binary_dir" "$CLI_BINARY"
           fi
       - uses: actions/upload-artifact@v7
         with:
@@ -206,6 +207,11 @@ jobs:
             [[ -s "$asset" ]] || { echo "Missing asset: $asset" >&2; exit 1; }
           done
           cat > release-notes.md <<'NOTES'
+          ## 更新方式
+          - 从 **v0.2.0 或更早版本** 升级：请先手动下载安装本页对应的桌面版或 CLI。
+          - 从 **v0.3.0** 起，桌面版可在「偏好设置 → 应用更新」检查并安装新版，也可开启「空闲时自动安装并重启」。CLI 使用 `rkdevcli update --install` 原位升级，`--check` 只检查。
+          - 更新包直接来自本仓库的 GitHub Release。SHA-256 缺失或不匹配时停止更新。
+
           ## 下载 / Downloads
           - **macos-arm64.dmg**：Apple Silicon（M 系列）Mac
           - **windows-x64-setup.exe**：Windows x64 安装程序
@@ -216,11 +222,30 @@ jobs:
 
           使用与开发板匹配的 Loader 和固件。写入或擦除前备份重要数据。功能、安装和构建说明见仓库 README。
           NOTES
-          if draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
+          if release_state="$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv' 2>/dev/null)"; then
+            read -r draft existing_prerelease <<< "$release_state"
             [[ "$draft" == true ]] || { echo 'Release already published; use a new version instead of replacing it.' >&2; exit 1; }
+            if [[ "$existing_prerelease" == true ]]; then
+              prerelease=true
+            fi
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft \
+            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease="$prerelease" \
               --title "RKDevTool Next $RELEASE_TAG" --notes-file release-notes.md
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          # The clients use GitHub's asset digests directly. Keep an incomplete release in draft.
+          release_id="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
+          verified_names="$(gh api "repos/$GH_REPO/releases/$release_id/assets" --paginate \
+            --jq '.[] | select(.state == "uploaded" and ((.digest // "") | test("^sha256:[0-9a-f]{64}$"))) | .name')"
+          for asset in "${assets[@]}"; do
+            grep -Fxq -- "${asset##*/}" <<< "$verified_names" || { echo "Missing GitHub SHA-256 for $asset" >&2; exit 1; }
+          done
+          latest=true
+          if [[ "$prerelease" == true ]]; then
+            latest=false
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$prerelease" --latest="$latest"

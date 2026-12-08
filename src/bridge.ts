@@ -1,6 +1,8 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AppUpdate,
+  AppUpdateProgress,
   DeviceInfo,
   DeviceQuery,
   DeviceReport,
@@ -24,6 +26,9 @@ type FileDialog =
   | { kind: "open" | "loader" | "directory" }
   | { kind: "save"; name: string; log: boolean };
 const choosePath = (request: FileDialog) => invoke<string | null>("choose_path", { request });
+const requireDesktopUpdater = () => {
+  if (!native) throw new Error("应用更新仅在桌面版可用");
+};
 
 export const exampleFirmware: FirmwareInfo = {
   path: "/demo/OrangePi_5_RK3588S_Android12.img",
@@ -217,6 +222,32 @@ export const api = {
           platform: "浏览器",
           backend: demo ? "交互演示" : "界面预览",
         };
+  },
+  async checkAppUpdate(): Promise<AppUpdate | null> {
+    requireDesktopUpdater();
+    return invoke("check_app_update");
+  },
+  async downloadAppUpdate(version: string, report: (progress: AppUpdateProgress) => void): Promise<string> {
+    requireDesktopUpdater();
+    const onProgress = new Channel(report);
+    try {
+      return await invoke<string>("download_app_update", { version, onProgress });
+    } finally {
+      // Late progress must not overwrite the completed state or a subsequent retry.
+      onProgress.onmessage = () => {};
+    }
+  },
+  async openAppUpdate(version: string): Promise<void> {
+    requireDesktopUpdater();
+    return invoke("open_app_update", { version });
+  },
+  async installAppUpdate(version: string): Promise<"busy" | "started"> {
+    requireDesktopUpdater();
+    return invoke("install_app_update", { version });
+  },
+  async openAppReleases(): Promise<void> {
+    requireDesktopUpdater();
+    return invoke("open_app_releases");
   },
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   saveMcpSettings: (draft: McpSettingsDraft) =>

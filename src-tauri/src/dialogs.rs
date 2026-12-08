@@ -44,6 +44,21 @@ impl DesktopDialogs {
         self.picker.lock().map_err(|_| "文件窗口状态异常。".into())
     }
 
+    /// Unlike an incoming MCP request, an update must never dismiss an open picker.
+    pub(crate) fn reserve_for_update(&self) -> Result<Option<OwnedSemaphorePermit>, String> {
+        let Ok(priority) = self.priority.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        if self
+            .active_picker()?
+            .upgrade()
+            .is_some_and(|p| !p.closed.is_cancelled())
+        {
+            return Ok(None);
+        }
+        Ok(Some(priority))
+    }
+
     fn begin_picker(&self) -> Result<Arc<Picker>, String> {
         // Register before releasing priority so MCP can also cancel a picker
         // that has been scheduled but is not visible yet.

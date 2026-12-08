@@ -9,8 +9,9 @@ license = "GPL-3.0-only"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:objc2-app-kit", "windows-sys/Win32_UI_WindowsAndMessaging"]
-headless-cli = ["maintenance-cli", "tokio/signal"]
+desktop = ["release-update", "dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:open", "dep:objc2-app-kit", "windows-sys/Win32_System_Com", "windows-sys/Win32_System_Registry", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
+headless-cli = ["release-update", "maintenance-cli", "dep:tar", "tokio/process", "tokio/signal"]
+release-update = ["dep:reqwest", "dep:semver", "dep:sha2", "dep:libc", "tokio/fs", "tokio/io-util"]
 maintenance-cli = ["dep:crc32fast"]
 
 [[bin]]
@@ -38,6 +39,10 @@ tauri-build = { version = "2", optional = true , features = [] }
 [dependencies]
 tauri = { version = "2", optional = true , features = [] }
 tauri-plugin-dialog = { version = "2", optional = true }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "stream", "native-tls", "system-proxy"] }
+open = { version = "5.4.5", optional = true, features = ["shellexecute-on-windows"] }
+semver = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -55,6 +60,7 @@ tokio-util = "0.7"
 # In-process archive readers; no external unzip/xz/gzip/bzip2 CLI at runtime.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
+tar = { version = "0.4", optional = true, default-features = false }
 xz2 = { version = "0.1", features = ["static"] }
 bzip2 = { version = "0.5", features = ["static"] }
 tempfile = "3"
@@ -62,6 +68,9 @@ crc32fast = { version = "1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPanel", "NSSavePanel", "NSWindow"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

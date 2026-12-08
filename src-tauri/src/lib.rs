@@ -14,7 +14,13 @@ mod local_jobs;
 pub mod maintenance;
 mod mcp;
 mod model;
+#[cfg(feature = "release-update")]
+mod release_update;
 mod state;
+#[cfg(feature = "desktop")]
+mod update_install;
+#[cfg(feature = "desktop")]
+mod updates;
 mod usb;
 
 use model::*;
@@ -191,7 +197,10 @@ fn get_runtime_info() -> RuntimeInfo {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(updates::Updates::default())
         .setup(|app| {
+            #[cfg(windows)]
+            updates::clean_installed_stages(app.handle());
             let directory = app.path().app_data_dir()?;
             let backend =
                 Arc::new(Backend::load(directory.clone()).map_err(std::io::Error::other)?);
@@ -207,7 +216,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Arc<Backend>>();
-                if state.is_busy() {
+                if window.state::<updates::Updates>().blocks_close() {
+                    api.prevent_close();
+                } else if state.is_busy() {
                     api.prevent_close();
                     state.warn_close(window.app_handle());
                 }
@@ -227,6 +238,11 @@ pub fn run() {
             get_history,
             export_logs,
             get_runtime_info,
+            updates::check_app_update,
+            updates::download_app_update,
+            updates::install_app_update,
+            updates::open_app_update,
+            updates::open_app_releases,
             mcp::mcp_status,
             mcp::save_mcp_settings
         ])
@@ -235,7 +251,9 @@ pub fn run() {
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             let state = app.state::<Arc<Backend>>();
-            if state.is_busy() {
+            if app.state::<updates::Updates>().blocks_close() {
+                api.prevent_exit();
+            } else if state.is_busy() {
                 api.prevent_exit();
                 state.warn_close(app);
             }

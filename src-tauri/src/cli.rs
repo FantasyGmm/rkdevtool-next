@@ -1,4 +1,5 @@
 mod flash;
+mod update;
 
 use crate::{advanced, archive, firmware, maintenance, mcp, usb};
 use std::{
@@ -19,6 +20,8 @@ const HELP: &str = "rkdevcli [--help | --version]
   flash-info                    Read Loader flash information as JSON
   inspect FILE                  Inspect a firmware image or archive as JSON
   unpack FILE OUTPUT_DIR        Extract RKFW/RKAF into a new child directory
+  update [--check | --output-dir DIR | --install]
+                                Check for, download or install a verified CLI update
   flash FILE --device ID --allow-flash [--start-sector LBA | --partition NAME] [--reboot]
   serve --state-dir DIRECTORY [--allow-flash]
   maintenance [--allow-device-write] COMMAND
@@ -99,6 +102,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("update") => update::run(args),
         Some("flash") => flash::run(args),
         Some("maintenance") => maintenance::run_as("rkdevcli maintenance", args),
         Some("serve") => {

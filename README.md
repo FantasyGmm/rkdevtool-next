@@ -55,6 +55,14 @@ xattr -dr com.apple.quarantine "/Applications/RKDevTool Next.app"
 
 **Linux USB 权限：** 如果普通用户能启动应用但无法访问开发板，请用发行版的 udev 规则授权目标 Rockusb 设备。安装包不会自动修改 USB 权限，不建议用 root 运行应用。
 
+### 更新桌面版
+
+打开「偏好设置 → 应用更新」。默认在启动时检查本仓库的最新稳定 Release，把对应平台的安装包下载到系统下载目录。下载后校验 GitHub 提供的 SHA-256，安装前再校验一次；摘要缺失或不匹配就停止，不运行安装包。
+
+想让应用自己完成升级，勾选 **「空闲时自动安装并重启」** 并保存。这是独立开关，默认关闭；仅开启自动下载不会重启应用。开启后，应用会等到烧录、备份、解包结束，且没有待确认操作或未保存的工作，再安装并重新打开。也可以在更新就绪后直接点 **「安装并重启」**。
+
+Windows 使用当前用户的 NSIS 安装器；macOS 替换已安装的可写 `.app`；Linux 替换启动时使用的 AppImage，或通过系统授权安装对应的 Debian 包。不能原位安装时，可从设置打开安装包或下载目录手动更新。没有更新入口的旧版需先从 [GitHub Releases](https://github.com/FantasyGmm/rkdevtool-next/releases/latest) 手动升级一次。
+
 ## 开始烧录
 
 1. 按开发板文档进入 **Maskrom / Loader**，将 USB 数据线接到板卡的 OTG / Device 接口。
@@ -89,6 +97,17 @@ mkdir -p ./output
 ```
 
 `scan` 将设备列表输出为 JSON。`inspect` 不访问 USB，将 RKFW/RKAF、RAW、MiniLoader 或 ZIP/gzip/xz/bzip2 中可用的镜像信息输出为 JSON。`unpack` 只解包 RKFW/RKAF：在已存在的 `./output` 下新建子目录，不覆盖文件，并输出新目录路径。
+
+**更新 CLI：** 只在显式运行 `update` 时联网，不访问设备。
+
+```bash
+./rkdevcli update --check             # 只检查版本
+./rkdevcli update --install           # 下载、校验并替换当前 rkdevcli
+./rkdevcli update                     # 下载并校验到当前目录
+./rkdevcli update --output-dir ./output  # 或选择已有目录
+```
+
+`--install` 需要当前账号对 CLI 安装目录有写权限。它从已校验的压缩包提取新版，在替换前后各运行一次 `--version`，不会重放 `flash`、`serve` 等命令。只想保留压缩包或没有安装目录写权限时，用不带 `--install` 的下载命令；它会输出文件路径，不替换程序。
 
 只连接一台 **Loader** 模式的 RockUSB 设备，关闭其他可能占用 USB 的工具后，可以直接读取芯片或 Flash 信息，无需先运行 `scan`：
 
@@ -234,7 +253,7 @@ Linux 源码构建需安装 WebKitGTK 4.1、OpenSSL、AppIndicator、librsvg、p
 [GitHub Actions 工作流](.github/workflows/desktop-build.yml) 使用 GitHub-hosted runner：
 
 - 推送 `main`、提交 Pull Request，或手动运行：构建 **macOS arm64 / Windows x64 / Linux x86_64** 桌面安装包和 CLI 压缩包，保存为 Actions artifacts。登录 GitHub 后，可从对应运行的 **Artifacts** 下载 Linux `.deb` 和 `.AppImage` 试用包。
-- 推送 `v*` 标签：校验标签与源码版本一致；全部构建成功后，将七个产物一起发布到 GitHub Release。
+- 推送 `v*` 标签：校验标签与源码版本一致；全部构建成功后，上传四个桌面包和三个 CLI 压缩包。GitHub 为每个上传的文件生成 SHA-256；七个文件的摘要齐全才公开 Release。预发布版本不进入稳定更新通道。
 - 任一平台失败：不发布新的 Release。上传失败时保留草稿，可修复流水线后重跑；已发布的版本不覆盖，后续修改使用新版本号。
 
 发布新版本时，同步修改以下版本号并提交：
@@ -251,11 +270,11 @@ src-tauri/tauri.conf.json
 
 ```bash
 npm run check:version
-git tag v0.2.0
-git push origin main v0.2.0
+git tag v0.2.1
+git push origin main v0.2.1
 ```
 
-工作流使用仓库内置的 `GITHUB_TOKEN` 发布，无需额外保存 GitHub PAT、Apple 证书或签名密钥。构建不连接开发板，也不执行烧录或擦除。
+工作流使用仓库内置的 `GITHUB_TOKEN` 发布，不需要额外的签名密钥或 GitHub PAT。构建不连接开发板，也不执行烧录或擦除。
 
 ## 代码结构
 

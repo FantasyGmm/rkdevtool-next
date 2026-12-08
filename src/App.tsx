@@ -54,6 +54,8 @@ import {
 } from "./demo-files";
 import { inspectBrowserFirmware } from "./browser-files";
 import { McpSettings } from "./McpSettings";
+import { UpdateSettings } from "./UpdateSettings";
+import { useAppUpdate, type AppUpdater } from "./useAppUpdate";
 import { productName as appName, version as appVersion } from "../src-tauri/tauri.conf.json";
 import type {
   DeviceInfo,
@@ -69,11 +71,15 @@ import type {
 
 type Page = "flash" | "partitions" | "advanced";
 const PREFERENCES_STORAGE_KEY = "rkdevtool-next-preferences";
+const UPDATE_IDLE_DELAY = 15_000;
 type LogLine = { id: number; time: string; level: OperationEvent["level"]; text: string };
 type Preferences = {
   reboot: boolean;
   theme: "light" | "dark" | "system";
+  autoUpdate: boolean;
+  autoInstall: boolean;
 };
+type DialogPreferences = Pick<Preferences, "theme" | "autoUpdate" | "autoInstall">;
 type Pending = {
   request: OperationRequest;
   target: DeviceInfo;
@@ -198,18 +204,23 @@ function Modal({
   );
 }
 
-function PreferencesDialog({ savedTheme, saveTheme, close }: {
-  savedTheme: Preferences["theme"];
-  saveTheme: (theme: Preferences["theme"]) => void;
+function PreferencesDialog({ saved, savePreferences, updater, applyBlocked, close }: {
+  saved: DialogPreferences;
+  savePreferences: (preferences: DialogPreferences) => void;
+  updater: AppUpdater;
+  applyBlocked: boolean;
   close: () => void;
 }) {
-  const [theme, setTheme] = useState(savedTheme);
+  const [theme, setTheme] = useState(saved.theme);
+  const [autoUpdate, setAutoUpdate] = useState(saved.autoUpdate);
+  const [autoInstall, setAutoInstall] = useState(saved.autoInstall);
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [draft, setDraft] = useState<McpSettingsDraft | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [confirmUnattended, setConfirmUnattended] = useState(false);
 
   useEffect(() => {
@@ -225,26 +236,43 @@ function PreferencesDialog({ savedTheme, saveTheme, close }: {
     return () => { mounted = false; };
   }, [attempt]);
 
-  const mcpChanged = !!(status && draft && (
+  const mcpEdited = !!(status && draft && (
     draft.enabled !== status.enabled || draft.flashApproval !== status.flashApproval ||
-    draft.resetToken || (draft.enabled && !status.running)
+    draft.resetToken
   ));
-  const dirty = theme !== savedTheme || mcpChanged;
+  const mcpChanged = mcpEdited || !!(status && draft?.enabled && !status.running);
+  const preferencesChanged = theme !== saved.theme || autoUpdate !== saved.autoUpdate ||
+    autoInstall !== saved.autoInstall;
+  const dirty = preferencesChanged || mcpEdited;
+  const disabled = saving || updater.isApplying();
+  const applyBlockedReason = applyBlocked ? "有任务或确认对话框尚未结束。" : null;
+  const installBlockedReason = applyBlockedReason || (dirty ? "请先保存或取消偏好设置中的更改。" : null);
+  const runUpdateAction = (action: () => Promise<void>) => {
+    if (!savingRef.current && !confirmUnattended) void action();
+  };
   const save = async () => {
+    if (savingRef.current || updater.isApplying()) return;
+    savingRef.current = true;
     setConfirmUnattended(false);
     setSaveError(null);
     setSaving(true);
     try {
-      if (mcpChanged && draft) await api.saveMcpSettings(draft);
-      if (theme !== savedTheme) saveTheme(theme);
+      if (mcpChanged && draft) {
+        const next = await api.saveMcpSettings(draft);
+        setStatus(next);
+        setDraft({ enabled: next.enabled, flashApproval: next.flashApproval, resetToken: false });
+      }
+      if (preferencesChanged) savePreferences({ theme, autoUpdate, autoInstall });
       close();
     } catch (error) {
       setSaveError(errorText(error));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
   const requestSave = () => {
+    if (savingRef.current || updater.isApplying()) return;
     if (mcpChanged && status && draft?.flashApproval === "unattended" && (
       status.flashApproval !== "unattended" || (draft.enabled && !status.running)
     )) {
@@ -258,10 +286,10 @@ function PreferencesDialog({ savedTheme, saveTheme, close }: {
     <>
       <Modal
         title="偏好设置"
-        close={() => { if (!saving) close(); }}
-        closeDisabled={saving}
+        close={() => { if (!savingRef.current && !updater.isApplying()) close(); }}
+        closeDisabled={disabled}
         footer={
-          <button className="button primary" disabled={!dirty || saving} onClick={requestSave}>
+          <button className="button primary" disabled={(!preferencesChanged && !mcpChanged) || disabled} onClick={requestSave}>
             {saving ? "保存中…" : "保存"} <Check size={15} />
           </button>
         }
@@ -275,14 +303,26 @@ function PreferencesDialog({ savedTheme, saveTheme, close }: {
               ["system", Monitor, "跟随系统"],
             ] as const).map(([value, Icon, label]) => (
               <button className={theme === value ? "selected" : ""} key={value}
-                disabled={saving} aria-pressed={theme === value} onClick={() => setTheme(value)}>
+                disabled={disabled} aria-pressed={theme === value} onClick={() => setTheme(value)}>
                 <Icon size={19} /> {label}
                 {theme === value && <Check size={13} />}
               </button>
             ))}
           </div>
         </div>
-        <McpSettings status={status} draft={draft} saving={saving} loadError={loadError}
+        <UpdateSettings
+          currentVersion={appVersion}
+          autoDownload={autoUpdate}
+          changeAutoDownload={setAutoUpdate}
+          autoInstall={autoInstall}
+          changeAutoInstall={setAutoInstall}
+          updater={updater}
+          disabled={disabled}
+          applyBlockedReason={applyBlockedReason}
+          installBlockedReason={installBlockedReason}
+          runUpdateAction={runUpdateAction}
+        />
+        <McpSettings status={status} draft={draft} saving={disabled} loadError={loadError}
           change={setDraft} reload={() => { setLoadError(null); setAttempt((value) => value + 1); }} />
         {saveError && <p className="field-error" role="alert">{saveError}</p>}
         <div className="about-box">
@@ -389,22 +429,68 @@ export default function App() {
         theme: ["light", "dark", "system"].includes(p.theme)
           ? p.theme
           : "light",
+        autoUpdate: p.autoUpdate !== false,
+        autoInstall: p.autoInstall === true,
       };
     } catch {
-      return { reboot: true, theme: "light" };
+      return { reboot: true, theme: "light", autoUpdate: true, autoInstall: false };
     }
   });
+  const savePreferences = (changes: Partial<Preferences>) => {
+    const next = { ...prefs, ...changes };
+    localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(next));
+    setPrefs(next);
+  };
   const busy = toolBusy || starting || shortKind !== null ||
     job?.status === "running" || mcpJob !== null || mcpStorageBusy;
   // This synchronous reservation belongs to the active operation, not the last render.
   const busyRef = useRef(false);
-  const deviceWorkBusy = useCallback(
-    () => busyRef.current || mcpJobRef.current !== null || mcpStorageBusyRef.current,
-    [],
-  );
   const scanInFlight = useRef<Promise<void> | null>(null);
-  const scanGeneration = useRef(0);
   const manualScanRequested = useRef(false);
+  const [localActivity, setLocalActivity] = useState(false);
+  const localActivityCount = useRef(0);
+  const lastUpdateActivity = useRef(Date.now());
+  const noteUpdateActivity = useCallback(() => { lastUpdateActivity.current = Date.now(); }, []);
+  const applyBlocked = busy || scanning || reading || inspecting || localActivity ||
+    pending !== null || picker !== null || dragging || stopping || mcpStopping;
+  // These workflow inputs are not persisted. Do not discard them on an unattended restart.
+  const workflowDraft = !!(firmware || archive) || addressRows.length !== 1 ||
+    addressRows.some((row) => !row.enabled || row.name !== "镜像 1" || row.address !== "0x0" || row.file) ||
+    storageChoice !== "emmc" || exportAddress !== "0x0" || exportSectors !== "0x2000" ||
+    eraseMode !== "range" || eraseAddress !== "0x0" || eraseSectors !== "0x2000" || !!erasePartition;
+  const canApplyUpdate = () => !applyBlocked && !busyRef.current && localActivityCount.current === 0 &&
+    !manualScanRequested.current && mcpJobRef.current === null && !mcpStorageBusyRef.current;
+  const autoInstallBlocked = applyBlocked || settingsOpen || workflowDraft || !eventsReady;
+  const updater = useAppUpdate({
+    autoDownload: prefs.autoUpdate,
+    autoInstall: prefs.autoInstall,
+    autoBlocked: autoInstallBlocked,
+    canApply: canApplyUpdate,
+    autoWait: () => Math.max(
+      UPDATE_IDLE_DELAY - (Date.now() - lastUpdateActivity.current),
+      canApplyUpdate() && !scanInFlight.current ? 0 : 1_000,
+    ),
+  });
+  const { isInstalling } = updater;
+  const updateState = updater.state;
+  const updateInstalling = updateState.status === "installing" || updateState.status === "restarting";
+  const updateFailed = updateState.status === "ready" && !!(updateState.installError || updateState.openError);
+  const deviceWorkBusy = useCallback(
+    () => isInstalling() || busyRef.current || mcpJobRef.current !== null || mcpStorageBusyRef.current,
+    [isInstalling],
+  );
+  const runLocalActivity = useCallback(async (action: () => Promise<void>) => {
+    if (isInstalling()) return;
+    localActivityCount.current += 1;
+    setLocalActivity(true);
+    try {
+      await action();
+    } finally {
+      localActivityCount.current -= 1;
+      if (localActivityCount.current === 0) setLocalActivity(false);
+    }
+  }, [isInstalling]);
+  const scanGeneration = useRef(0);
   const lastScanError = useRef("");
   const logsBody = useRef<HTMLDivElement>(null);
   const followLogs = useRef(true);
@@ -641,7 +727,6 @@ export default function App() {
     setStorage(demo ? "eMMC" : "—");
   }, [selectedId, device?.mode]);
   useEffect(() => {
-    localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(prefs));
     const media = matchMedia("(prefers-color-scheme: dark)");
     const update = () => {
       document.documentElement.dataset.theme =
@@ -654,7 +739,16 @@ export default function App() {
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
-  }, [prefs]);
+  }, [prefs.theme]);
+  useEffect(() => {
+    if (!native || !prefs.autoInstall) return;
+    const events = ["pointerdown", "pointermove", "click", "keydown", "wheel", "input", "focus"] as const;
+    events.forEach((event) => window.addEventListener(event, noteUpdateActivity, { capture: true, passive: true }));
+    return () => events.forEach((event) => window.removeEventListener(event, noteUpdateActivity, true));
+  }, [prefs.autoInstall, noteUpdateActivity]);
+  useEffect(() => {
+    if (prefs.autoInstall) noteUpdateActivity();
+  }, [prefs.autoInstall, autoInstallBlocked, noteUpdateActivity]);
   const rememberLogAnchor = useCallback(() => {
     const body = logsBody.current;
     if (!body) return;
@@ -772,14 +866,15 @@ export default function App() {
     import("@tauri-apps/api/webview")
       .then(async ({ getCurrentWebview }) => {
         const fn = await getCurrentWebview().onDragDropEvent((event) => {
-          if (pageRef.current !== "flash") { setDragging(false); return; }
+          noteUpdateActivity();
+          if (isInstalling() || pageRef.current !== "flash") { setDragging(false); return; }
           if (event.payload.type === "over") setDragging(true);
           if (event.payload.type === "leave") setDragging(false);
           if (event.payload.type === "drop") {
             setDragging(false);
             if (event.payload.paths.length === 1) {
               const path = event.payload.paths[0];
-              void acceptFirmware({ path, name: shortFile(path), size: 0 });
+              void runLocalActivity(() => acceptFirmware({ path, name: shortFile(path), size: 0 }));
             } else fail("一次请选择一个文件");
           }
         });
@@ -791,7 +886,7 @@ export default function App() {
       disposed = true;
       unsubscribe?.();
     };
-  }, [acceptFirmware, fail]);
+  }, [acceptFirmware, fail, isInstalling, noteUpdateActivity, runLocalActivity]);
   const acceptBrowserFile = async (file: File) => {
     if (busyRef.current) return;
     setInspecting(true);
@@ -804,14 +899,14 @@ export default function App() {
       fail(errorText(e));
     } finally { setInspecting(false); }
   };
-  const chooseFirmware = async () => {
+  const chooseFirmware = () => runLocalActivity(async () => {
     try {
       const picked = await pickFile();
       if (picked) await acceptFirmware(picked);
     } catch (e) {
       fail(errorText(e));
     }
-  };
+  });
   const requestFor = (kind: OperationKind): OperationRequest => ({
     deviceId: selectedId,
     kind,
@@ -871,7 +966,7 @@ export default function App() {
       fail(errorText(e));
     }
   };
-  const loadLoader = async () => {
+  const loadLoader = () => runLocalActivity(async () => {
     if (!device || busy) return;
     try {
       const picked = await pickFile(true);
@@ -880,11 +975,11 @@ export default function App() {
     } catch (e) {
       fail(errorText(e));
     }
-  };
-  const prepare = async (
+  });
+  const prepare = (
     kind: "flash" | "backup" | "erase",
     partition?: PartitionInfo,
-  ) => {
+  ) => runLocalActivity(async () => {
     const loadEmbeddedLoader = kind === "flash" && !partition && canFlashFromMaskrom;
     if (!device || busy || (!loaderMode && !loadEmbeddedLoader)) return;
     const request = requestFor(kind);
@@ -978,7 +1073,7 @@ export default function App() {
     } catch (e) {
       fail(errorText(e));
     }
-  };
+  });
   const readPartitions = async () => {
     if (!device || deviceWorkBusy() || !loaderMode) return;
     const key = currentDeviceKey.current;
@@ -1015,7 +1110,7 @@ export default function App() {
     setAddressRows((rows) =>
       rows.map((row) => (row.id === id ? { ...row, ...value } : row)),
     );
-  const chooseRowFile = async (row: AddressRow) => {
+  const chooseRowFile = (row: AddressRow) => runLocalActivity(async () => {
     try {
       const picked = await pickFile(false, "raw");
       if (!picked) return;
@@ -1032,7 +1127,7 @@ export default function App() {
     } catch (e) {
       fail(errorText(e));
     }
-  };
+  });
   const prepareAddressWrite = () => {
     if ((!native && !demo) || !device || !loaderMode || busy || !addressReady) return;
     const rows = selectedAddressRows;
@@ -1123,7 +1218,7 @@ export default function App() {
       busyRef.current = false; setToolBusy(false); void scan();
     }
   };
-  const unpackFirmware = async () => {
+  const unpackFirmware = () => runLocalActivity(async () => {
     if ((!native && !demo) || busy) return;
     try {
       const picked = await pickFile(false, "rkfw");
@@ -1146,8 +1241,8 @@ export default function App() {
         busyRef.current = false; setStarting(false); throw e;
       }
     } catch (e) { fail(errorText(e)); }
-  };
-  const exportImage = async () => {
+  });
+  const exportImage = () => runLocalActivity(async () => {
     if ((!native && !demo) || !device || !loaderMode || busy) return;
     if (!validSector(exportAddress) || !validSector(exportSectors) || Number(exportSectors) === 0 ||
       !Number.isSafeInteger(Number(exportAddress) + Number(exportSectors)) ||
@@ -1159,7 +1254,7 @@ export default function App() {
       if (!outputPath) return;
       await submit({ ...requestFor("backup"), startSector: Number(exportAddress), sectors: Number(exportSectors), outputPath }, demo ? { label: "导出镜像" } : undefined);
     } catch (e) { fail(errorText(e)); }
-  };
+  });
   const eraseRangeError = !validSector(eraseAddress) || !validSector(eraseSectors) || Number(eraseSectors) === 0
     ? "请输入有效起始扇区和大于 0 的扇区数。"
     : !Number.isSafeInteger(Number(eraseAddress) + Number(eraseSectors))
@@ -1227,7 +1322,7 @@ export default function App() {
           <img src="/icon.png" alt="" />
           <strong>{appName}</strong>
         </div>
-        <nav className="page-tabs" role="tablist" aria-label="工作区">
+        <nav className="page-tabs" role="tablist" aria-label="工作区" inert={updateInstalling}>
           {(
             [
               ["flash", "烧录"],
@@ -1250,10 +1345,20 @@ export default function App() {
         </nav>
         <div className="toolbar-actions">
           {!native && <span className="preview-label" title={demo ? "模拟设备与任务，不访问真实 USB" : "浏览器预览，USB 操作仅限桌面应用"}>{demo ? "演示 · 不写入设备" : "界面预览 · 无 USB"}</span>}
-
+          {updateInstalling ? (
+            <span className="update-notice" role="status">
+              <LoaderCircle size={15} className="spin" />
+              {updateState.status === "restarting" ? "即将重启" : "正在准备安装"}
+            </span>
+          ) : (updateState.status === "ready" || updateState.status === "opening") && (
+            <button className="update-notice" onClick={() => setSettingsOpen(true)}>
+              <ArrowDownToLine size={15} /> {updateFailed ? "更新待处理" : "更新已下载"}
+            </button>
+          )}
           <button
             className="icon-button"
-            onClick={() => setSettingsOpen(true)}
+            disabled={updateInstalling}
+            onClick={() => { if (!isInstalling()) setSettingsOpen(true); }}
             aria-label="偏好设置"
             title="偏好设置"
           >
@@ -1266,6 +1371,7 @@ export default function App() {
         id="workspace"
         role="tabpanel"
         aria-labelledby={"tab-" + page}
+        inert={updateInstalling}
       >
         <div className="workspace-content">
         {(mcpJob || mcpStorageBusy) && (
@@ -1525,9 +1631,10 @@ export default function App() {
                     type="checkbox"
                     checked={prefs.reboot}
                     disabled={busy}
-                    onChange={(e) =>
-                      setPrefs((p) => ({ ...p, reboot: e.target.checked }))
-                    }
+                    onChange={(e) => {
+                      try { savePreferences({ reboot: e.target.checked }); }
+                      catch (error) { fail(errorText(error)); }
+                    }}
                   />
                   完成后重启
                 </label>
@@ -2137,6 +2244,7 @@ export default function App() {
         <section
           className={"job-panel " + statusKind + (statusFailed ? " has-error" : "") + (compactProgress ? " compact-progress" : "")}
           aria-live="polite"
+          inert={updateInstalling}
         >
           <div className="job-top">
             <div className="job-label">
@@ -2330,8 +2438,10 @@ export default function App() {
       )}
       {settingsOpen && (
         <PreferencesDialog
-          savedTheme={prefs.theme}
-          saveTheme={(theme) => setPrefs((p) => ({ ...p, theme }))}
+          saved={prefs}
+          savePreferences={savePreferences}
+          updater={updater}
+          applyBlocked={applyBlocked}
           close={() => setSettingsOpen(false)}
         />
       )}

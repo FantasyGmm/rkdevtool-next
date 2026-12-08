@@ -116,6 +116,13 @@ impl Inner {
 
 #[cfg(feature = "desktop")]
 impl Controller {
+    /// Leave the saved settings intact; the new GUI restores the listener on startup.
+    pub(crate) async fn stop_for_restart(&self) {
+        if let Some(server) = self.inner.lock().await.server.take() {
+            server.stop().await;
+        }
+    }
+
     pub async fn restore(path: PathBuf, app: AppHandle, backend: Arc<Backend>) -> Self {
         let config_path = path.with_file_name(CLIENT_CONFIG_NAME);
         let dialogs = Arc::new(DesktopDialogs::default());

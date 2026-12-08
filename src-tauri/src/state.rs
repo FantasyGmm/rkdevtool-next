@@ -40,6 +40,9 @@ pub struct ActiveJob {
 
 pub struct Backend {
     pub usb_gate: Arc<AsyncMutex<()>>,
+    // Local jobs need no USB gate. Reserve both entrances before replacing the desktop app.
+    #[cfg(feature = "desktop")]
+    pub job_admission: Arc<AsyncMutex<()>>,
     pub active: Mutex<Option<ActiveJob>>,
     expected_reboot_disconnects: AsyncMutex<HashMap<String, Instant>>,
     history: Mutex<Vec<HistoryEntry>>,
@@ -75,6 +78,8 @@ impl Backend {
         history.truncate(HISTORY_LIMIT);
         Ok(Self {
             usb_gate: Arc::new(AsyncMutex::new(())),
+            #[cfg(feature = "desktop")]
+            job_admission: Arc::new(AsyncMutex::new(())),
             active: Mutex::new(None),
             expected_reboot_disconnects: AsyncMutex::new(HashMap::new()),
             history: Mutex::new(history),
@@ -109,6 +114,11 @@ impl Backend {
         cancel: Arc<AtomicBool>,
         _origin: JobOrigin,
     ) -> Result<(), String> {
+        #[cfg(feature = "desktop")]
+        let _admission = self
+            .job_admission
+            .try_lock()
+            .map_err(|_| "应用正在准备任务或安装更新，请稍后再试")?;
         let mut active = self
             .active
             .lock()

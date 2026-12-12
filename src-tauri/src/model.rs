@@ -39,6 +39,8 @@ pub struct FirmwareInfo {
     pub path: String,
     pub name: String,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded_size: Option<u64>,
     pub kind: String,
     pub has_embedded_loader: bool,
     pub model: Option<String>,
@@ -66,7 +68,9 @@ pub struct OperationRequest {
     pub kind: OperationKind,
     pub firmware_path: Option<String>,
     pub output_path: Option<String>,
-    pub start_sector: u64,
+    // Absence requests a package; Some(0) explicitly authorizes a disk image at LBA 0.
+    pub start_sector: Option<u64>,
+    pub expected_plan: Option<String>,
     pub sectors: Option<u64>,
     // Accept the removed option in older requests without affecting execution.
     #[serde(default, skip_serializing, rename = "verify")]
@@ -81,7 +85,7 @@ pub struct OperationRequest {
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriteEntry {
-    /// A label for this RAW image.
+    /// A label for this RAW or Android sparse image.
     pub name: String,
     /// Absolute local image path.
     pub path: String,

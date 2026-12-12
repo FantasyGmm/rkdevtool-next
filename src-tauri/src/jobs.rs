@@ -1,7 +1,8 @@
+mod plan;
 use crate::host::Host;
 use crate::{
     archive,
-    firmware::{self, Image},
+    firmware::{self, Package},
     gpt, loader,
     model::*,
     state::{Backend, JobOrigin},
@@ -9,6 +10,8 @@ use crate::{
 };
 use chrono::Utc;
 use futures_util::FutureExt;
+pub(crate) use plan::FlashPreview;
+use plan::{FlashPlan, PlannedWrite, Source};
 use rockusb::{operation, protocol::StorageIndex};
 use std::{
     fs::{self, File, OpenOptions},
@@ -23,27 +26,11 @@ use std::{
 use tokio::sync::OwnedMutexGuard;
 
 const CANCELLED: &str = "__RK_STUDIO_CANCELLED_AT_SAFE_BOUNDARY__";
-type SourceStamp = (u64, Option<std::time::SystemTime>);
 
-struct PreparedWrite {
-    name: String,
-    start_sector: u64,
-    file: File,
-    stamp: SourceStamp,
-}
-
-fn source_stamp(file: &File) -> Result<SourceStamp, String> {
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("无法检查源文件：{e}"))?;
-    Ok((meta.len(), meta.modified().ok()))
-}
-
-fn check_source(file: &File, stamp: SourceStamp) -> Result<(), String> {
-    if source_stamp(file)? != stamp {
-        return Err("源固件文件发生变化；已停止，请重新选择文件".into());
-    }
-    Ok(())
+pub(crate) async fn preview_flash(request: OperationRequest) -> Result<FlashPreview, String> {
+    tokio::task::spawn_blocking(move || FlashPlan::build(&request)?.preview(&request))
+        .await
+        .map_err(|e| format!("生成烧录计划失败：{e}"))?
 }
 
 fn validate_batch_ranges(ranges: &mut [(u64, u64)], capacity: u64) -> Result<(), String> {
@@ -81,12 +68,9 @@ pub struct Prepared {
     request: OperationRequest,
     target: Target,
     session: Option<Session>,
-    image: Option<Image>,
-    source: Option<File>,
-    source_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     capacity: Option<u64>,
-    writes: Vec<PreparedWrite>,
-    extracted: Option<archive::ExtractedImage>,
+    plan: Option<FlashPlan>,
+    loader: Option<Source>,
 }
 
 fn checked_range(start: u64, sectors: u64, capacity: u64) -> Result<(), String> {
@@ -132,21 +116,12 @@ pub async fn prepare(request: OperationRequest) -> Result<Prepared, String> {
     if request.device_id.is_empty() {
         return Err("请先选择目标设备".into());
     }
-    let is_batch = request.writes.is_some();
-    if let Some(writes) = &request.writes {
-        if request.kind != OperationKind::Flash
-            || writes.is_empty()
-            || writes.len() > 128
-            || request.firmware_path.is_some()
-            || request.sectors.is_some()
-            || request.start_sector != 0
-            || request.partition_name.is_some()
+    if request.kind != OperationKind::Flash
+        && (request.writes.is_some()
             || request.archive_member.is_some()
-        {
-            return Err(
-                "批量写入须包含 1–128 个 RAW 条目，不能混用单文件、分区或压缩包参数".into(),
-            );
-        }
+            || request.expected_plan.is_some())
+    {
+        return Err("只有烧录支持批量写入、压缩包或写入计划".into());
     }
     if request.partition_name.is_some()
         && !matches!(
@@ -156,70 +131,46 @@ pub async fn prepare(request: OperationRequest) -> Result<Prepared, String> {
     {
         return Err("此操作不支持分区目标".into());
     }
-    if let Some(member) = &request.archive_member {
-        if request.kind != OperationKind::Flash {
-            return Err("仅固件写入支持压缩包成员".into());
+    let (request, plan, loader) = tokio::task::spawn_blocking(move || {
+        let mut plan = None;
+        let mut loader = None;
+        match request.kind {
+            OperationKind::Flash => {
+                let actual = FlashPlan::build(&request)?;
+                if let Some(expected) = &request.expected_plan {
+                    if &actual.preview(&request)?.token != expected {
+                        return Err("镜像或写入计划在确认后发生变化，请重新选择并核对".to_owned());
+                    }
+                }
+                plan = Some(actual);
+            }
+            OperationKind::Loader => {
+                let (source, image) =
+                    Source::inspect(&required_path(&request.firmware_path, "Loader")?)?;
+                if image.info.kind != "loader" || request.reboot {
+                    return Err("请使用 BOOT/LDR 格式的 MiniLoader；RAM 下载不支持自动重启".into());
+                }
+                loader = Some(source);
+            }
+            _ => {}
         }
-        let path = required_path(&request.firmware_path, "压缩包")?;
-        let archive = archive::inspect_archive(&path)?;
-        if !archive.entries.iter().any(|entry| &entry.name == member) {
-            return Err("压缩包中不存在所选镜像，请重新选择".into());
-        }
-    }
+        Ok::<_, String>((request, plan, loader))
+    })
+    .await
+    .map_err(|e| format!("文件预检异常：{e}"))??;
     let mut target = usb::resolve(&request.device_id).await?;
     usb::detect_handoff(&mut target).await;
-    let image = if !is_batch
-        && request.archive_member.is_none()
-        && matches!(request.kind, OperationKind::Flash | OperationKind::Loader)
-    {
-        Some(firmware::inspect(&required_path(
-            &request.firmware_path,
-            "固件文件",
-        )?)?)
-    } else {
-        None
-    };
-    if request.kind == OperationKind::Loader {
-        if target.info.mode != "maskrom" {
-            return Err(
-                "RAM Loader 下载仅适用于 Maskrom 模式；当前 Loader 不会被替换或持久化".into(),
-            );
-        }
-        if image.as_ref().is_none_or(|i| i.info.kind != "loader") {
-            return Err("请选择 BOOT/LDR 格式的 Rockchip MiniLoader 文件".into());
-        }
-        if request.reboot {
-            return Err("RAM Loader 下载不支持自动重启".into());
-        }
-    }
-    if request.kind == OperationKind::Flash && !is_batch && request.archive_member.is_none() {
-        let img = image.as_ref().ok_or("缺少固件")?;
-        if img.info.kind == "loader" {
-            return Err("MiniLoader 不能作为磁盘镜像写入；请使用下载 Loader 功能".into());
-        }
-        if img.package.is_some()
-            && (request.start_sector != 0
-                || request.sectors.is_some()
-                || request.partition_name.is_some())
-        {
-            return Err("RKFW/RKAF 升级包必须按完整分区布局烧录，不能指定原始扇区范围".into());
-        }
+    if request.kind == OperationKind::Loader && target.info.mode != "maskrom" {
+        return Err("RAM Loader 下载仅适用于 Maskrom 模式；当前 Loader 不会被替换或持久化".into());
     }
     if target.info.mode == "maskrom"
-        && !matches!(request.kind, OperationKind::Loader | OperationKind::Flash)
+        && request.kind != OperationKind::Loader
+        && !plan.as_ref().is_some_and(|plan| {
+            plan.has_loader()
+                || (matches!(plan, FlashPlan::Archive(..)) && request.start_sector.is_none())
+        })
     {
-        return Err("当前为 Maskrom 模式；请先下载适配此板卡的 Loader".into());
-    }
-    if target.info.mode == "maskrom"
-        && request.kind == OperationKind::Flash
-        && request.archive_member.is_none()
-        && image
-            .as_ref()
-            .is_none_or(|i| i.package.as_ref().is_none_or(|p| p.loader_offset.is_none()))
-    {
-        return Err(
-            "Maskrom 烧录需要 RKFW 内置 Loader；原始镜像或独立 RKAF 请先下载 Loader".into(),
-        );
+        return Err("Maskrom 烧录需要 RKFW 内置 Loader；其他操作请先下载适配的 Loader".into());
     }
     if request.kind == OperationKind::Backup {
         let path = PathBuf::from(required_path(&request.output_path, "备份保存位置")?);
@@ -233,26 +184,6 @@ pub async fn prepare(request: OperationRequest) -> Result<Prepared, String> {
             return Err("备份目标目录不存在".into());
         }
     }
-    let source = if let Some(image) = image.as_ref() {
-        Some(File::open(&image.info.path).map_err(|e| format!("无法打开固件：{e}"))?)
-    } else if request.archive_member.is_some() {
-        Some(
-            File::open(required_path(&request.firmware_path, "压缩包")?)
-                .map_err(|e| format!("无法打开压缩包：{e}"))?,
-        )
-    } else {
-        None
-    };
-    let source_metadata_stamp = source
-        .as_ref()
-        .map(|f| f.metadata().map(|m| (m.len(), m.modified().ok())))
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    if let (Some(image), Some((size, _))) = (&image, source_metadata_stamp) {
-        if image.info.size != size {
-            return Err("固件在检查后发生变化，请重新选择".into());
-        }
-    }
     let mut session = Session::open(&target).await?;
     let capacity = if target.info.mode == "loader"
         && matches!(
@@ -264,79 +195,40 @@ pub async fn prepare(request: OperationRequest) -> Result<Prepared, String> {
         None
     };
     if let Some(capacity) = capacity {
-        match request.kind {
-            OperationKind::Flash if image.as_ref().is_some_and(|i| i.package.is_none()) => {
-                let sectors = image.as_ref().unwrap().info.size.div_ceil(512);
-                if request.sectors.is_some_and(|limit| sectors > limit) {
-                    return Err("镜像大于所选目标分区；未进行写入".into());
-                }
-                checked_range(
-                    request.start_sector,
-                    request.sectors.unwrap_or(sectors),
-                    capacity,
-                )?;
-            }
-            OperationKind::Backup | OperationKind::Erase => checked_range(
-                request.start_sector,
+        if let Some(plan) = &plan {
+            plan.validate(&request, capacity)?;
+        } else {
+            checked_range(
+                request.start_sector.ok_or("请明确指定起始 LBA")?,
                 request.sectors.ok_or("请指定正数扇区长度")?,
                 capacity,
-            )?,
-            _ => {}
+            )?;
         }
     }
     if let Some(name) = &request.partition_name {
         let capacity = capacity.ok_or("分区操作需要 Loader 模式和有效容量")?;
-        let partitions = usb::partitions(&mut session).await?;
-        validate_partition_target(name, request.start_sector, request.sectors, &partitions)?;
-        if matches!(request.kind, OperationKind::Flash | OperationKind::Erase) {
-            let sectors = request.sectors.ok_or("缺少分区长度")?;
-            let start = request.start_sector;
-            checked_range(start, sectors, capacity)?;
-            let end = start + sectors;
-            if start < crate::gpt::DEVICE_PRIMARY_BYTES as u64 / 512
-                || partitions.iter().any(|part| {
-                    part.name != *name
-                        && part.start_sector < end
-                        && part.start_sector.saturating_add(part.sectors) > start
-                })
-            {
-                return Err("分区目标与主 GPT 或其他分区重叠；未进行写入".into());
-            }
-        }
-    }
-    let mut prepared_writes = Vec::new();
-    if let Some(writes) = &request.writes {
-        let capacity = capacity.ok_or("批量写入需要 Loader 模式和有效容量")?;
-        let mut ranges = Vec::new();
-        for entry in writes {
-            let file =
-                File::open(&entry.path).map_err(|e| format!("无法打开 {}：{e}", entry.name))?;
-            let stamp = source_stamp(&file)?;
-            let image = firmware::inspect(&entry.path)?;
-            check_source(&file, stamp)?;
-            if image.info.kind != "raw" || image.info.size != stamp.0 {
-                return Err(format!("批量条目 {} 必须为未改变的 RAW 镜像", entry.name));
-            }
-            ranges.push((entry.start_sector, stamp.0.div_ceil(512)));
-            prepared_writes.push(PreparedWrite {
-                name: entry.name.clone(),
-                start_sector: entry.start_sector,
-                file,
-                stamp,
-            });
-        }
-        validate_batch_ranges(&mut ranges, capacity)?;
+        let partitions = if matches!(request.kind, OperationKind::Flash | OperationKind::Erase) {
+            let mut table = [0; gpt::DEVICE_PRIMARY_BYTES];
+            session.read(0, &mut table).await?;
+            gpt::parse_device_for_write(&table, capacity)?
+                .ok_or("设备缺少有效主 GPT；未进行写入")?
+        } else {
+            usb::partitions(&mut session).await?
+        };
+        validate_partition_target(
+            name,
+            request.start_sector.ok_or("缺少分区起始 LBA")?,
+            request.sectors,
+            &partitions,
+        )?;
     }
     Ok(Prepared {
         request,
         target,
         session: Some(session),
-        image,
-        source,
-        source_stamp: source_metadata_stamp,
         capacity,
-        writes: prepared_writes,
-        extracted: None,
+        plan,
+        loader,
     })
 }
 
@@ -390,10 +282,6 @@ pub(crate) fn launch_task(
         let result = std::panic::AssertUnwindSafe(prepared.run(&mut report))
             .catch_unwind()
             .await;
-        let device_may_be_partial = matches!(
-            prepared.request.kind,
-            OperationKind::Flash | OperationKind::Erase
-        );
         if matches!(&result, Ok(Ok(())))
             && (matches!(
                 prepared.request.kind,
@@ -415,22 +303,27 @@ pub(crate) fn launch_task(
             }, "success"),
             Ok(Err(e)) if e == CANCELLED => (
                 "cancelled",
-                report.cancel_notice.clone().unwrap_or_else(|| if device_may_be_partial {
-                    "已在完整 USB 块传输后取消；已写入的数据不会回滚，请勿直接启动部分烧录的设备".into()
-                } else { "任务已在安全边界取消".into() }),
+                report.cancel_notice.clone().unwrap_or_else(|| match report.write_state {
+                    WriteState::NotStarted => "任务已取消，未写入或擦除存储".into(),
+                    WriteState::Started => "已在完整 USB 块传输后取消；已写入的数据不会回滚，请勿直接启动部分烧录的设备".into(),
+                    WriteState::Complete => "写入已完成，已取消后续重启".into(),
+                }),
                 "warning",
             ),
-            Ok(Err(e)) => (
-                "failed",
-                if device_may_be_partial { format!("操作失败：{e}。设备可能仅部分写入；请保持连接并按需要重新烧录") }
-                else { format!("操作失败：{e}") },
-                "error",
-            ),
-            Err(_) => (
-                "failed",
-                "后台任务异常终止；请重新连接设备并恢复烧录".into(),
-                "error",
-            ),
+            error => {
+                let reason = match error {
+                    Ok(Err(e)) => e,
+                    _ => "后台任务异常终止".into(),
+                };
+                let message = match report.write_state {
+                    WriteState::Started => format!("操作失败：{reason}。设备可能仅部分写入或擦除；请保持连接并检查设备"),
+                    WriteState::Complete => format!("写入已完成，但重启未确认：{reason}"),
+                    WriteState::NotStarted if matches!(prepared.request.kind, OperationKind::Flash | OperationKind::Erase) =>
+                        format!("预检失败，未写入或擦除存储：{reason}"),
+                    WriteState::NotStarted => format!("操作失败：{reason}"),
+                };
+                ("failed", message, "error")
+            }
         };
         entry.status = status.into();
         entry.duration_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -438,9 +331,8 @@ pub(crate) fn launch_task(
         // Release the claimed interface while the USB gate is still held.
         // A terminal event allows the UI to scan or start another operation.
         drop(prepared.session.take());
-        drop(prepared.source.take());
-        prepared.writes.clear();
-        drop(prepared.extracted.take());
+        drop(prepared.plan.take());
+        drop(prepared.loader.take());
         let history_result = backend.finish(entry);
         let message = match history_result {
             Ok(()) => message,
@@ -457,7 +349,15 @@ pub(crate) fn launch_task(
     Ok((id, task))
 }
 
+#[derive(Clone, Copy)]
+enum WriteState {
+    NotStarted,
+    Started,
+    Complete,
+}
+
 struct Reporter {
+    write_state: WriteState,
     app: Host,
     backend: Arc<Backend>,
     origin: JobOrigin,
@@ -482,6 +382,7 @@ impl Reporter {
         cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            write_state: WriteState::NotStarted,
             app,
             backend,
             origin,
@@ -504,6 +405,19 @@ impl Reporter {
             Ok(())
         }
     }
+    fn start_expansion(&mut self, bytes: u64, base: f64, span: f64) -> f64 {
+        if bytes == 0 {
+            return base;
+        }
+        self.phase(
+            "expanding",
+            "正在展开并校验 Android sparse 镜像",
+            bytes,
+            base,
+            span,
+        );
+        base + span
+    }
     fn phase(&mut self, stage: &str, message: &str, total: u64, base: f64, span: f64) {
         self.stage = stage.into();
         self.message = message.into();
@@ -520,7 +434,9 @@ impl Reporter {
     }
     fn advance(&mut self, delta: u64) {
         self.done = self.done.saturating_add(delta);
-        if self.last.elapsed() >= Duration::from_millis(80) || self.done >= self.total {
+        if self.last.elapsed() >= Duration::from_millis(80)
+            || (self.total > 0 && self.done >= self.total)
+        {
             self.emit("running", "info", false);
         }
     }
@@ -561,118 +477,17 @@ impl Reporter {
 
 impl Prepared {
     #[cfg(feature = "headless-cli")]
-    pub(crate) fn is_firmware_package(&self) -> bool {
-        self.image
-            .as_ref()
-            .is_some_and(|image| image.package.is_some())
+    pub(crate) fn flash_summary(&self) -> Option<String> {
+        self.plan.as_ref().map(|plan| plan.summary(&self.request))
     }
 
     async fn run(&mut self, report: &mut Reporter) -> Result<(), String> {
         report.check()?;
-        self.source_unchanged()?;
-        if let Some(member) = self.request.archive_member.clone() {
-            let path = required_path(&self.request.firmware_path, "压缩包")?;
-            let max_bytes = self
-                .capacity
-                .map(|capacity| capacity * 512)
-                .unwrap_or(128 * 1024 * 1024 * 1024)
-                .min(128 * 1024 * 1024 * 1024);
-            report.phase("extracting", "正在解压所选镜像", 0, 0.0, 0.0);
-            let extracted = archive::extract_selected(&path, &member, max_bytes, |bytes| {
-                report.check()?;
-                report.advance(bytes);
-                Ok(())
-            })?;
-            self.source_unchanged()?;
-            let path = extracted.path().to_str().ok_or("解压路径不是有效 UTF-8")?;
-            let image = firmware::inspect(path)?;
-            if image.info.kind == "loader" {
-                return Err("压缩包中的 MiniLoader 不能作为磁盘镜像写入".into());
-            }
-            if image.package.is_some()
-                && (self.request.start_sector != 0
-                    || self.request.sectors.is_some()
-                    || self.request.partition_name.is_some())
-            {
-                return Err("升级包不能按 RAW 地址或分区写入".into());
-            }
-            if self.target.info.mode == "maskrom"
-                && image
-                    .package
-                    .as_ref()
-                    .is_none_or(|p| p.loader_offset.is_none())
-            {
-                return Err("Maskrom 烧录需要内置 Loader 的 RKFW；请先下载适配的 Loader".into());
-            }
-            if image.package.is_none() {
-                let sectors = image.info.size.div_ceil(512);
-                if self.request.sectors.is_some_and(|limit| sectors > limit) {
-                    return Err("解压镜像大于所选分区；未进行写入".into());
-                }
-                checked_range(
-                    self.request.start_sector,
-                    self.request.sectors.unwrap_or(sectors),
-                    self.capacity.ok_or("未读取设备容量")?,
-                )?;
-            }
-            let file = File::open(path).map_err(|e| format!("无法打开解压镜像：{e}"))?;
-            self.source_stamp = Some(source_stamp(&file)?);
-            self.source = Some(file);
-            self.image = Some(image);
-            self.extracted = Some(extracted);
-        }
         match self.request.kind {
             OperationKind::Unpack => return Err("本地解包不能作为设备任务运行".into()),
             OperationKind::Flash => {
-                if !self.writes.is_empty() {
-                    let total = self
-                        .writes
-                        .iter()
-                        .try_fold(0u64, |sum, entry| {
-                            sum.checked_add(entry.stamp.0.div_ceil(512) * 512)
-                        })
-                        .ok_or("批量写入总长度溢出")?;
-                    report.phase("writing", "正在批量写入 RAW 镜像", total, 0.0, 100.0);
-                    // All files were inspected and all ranges checked before
-                    // launch. Recheck every source before the first write.
-                    for entry in &self.writes {
-                        check_source(&entry.file, entry.stamp)?;
-                    }
-                    for entry in &mut self.writes {
-                        report.check()?;
-                        check_source(&entry.file, entry.stamp)?;
-                        report.label(
-                            "writing",
-                            &format!("正在写入 {} · LBA {}", entry.name, entry.start_sector),
-                        );
-                        write_file(
-                            self.session.as_mut().ok_or("USB 会话已关闭")?,
-                            &mut entry.file,
-                            0,
-                            entry.stamp.0,
-                            entry.start_sector,
-                            report,
-                        )
-                        .await?;
-                        check_source(&entry.file, entry.stamp)?;
-                    }
-                } else if self.image.as_ref().is_some_and(|i| i.package.is_some()) {
-                    self.flash_package(report).await?;
-                } else {
-                    let size = self.image.as_ref().ok_or("缺少固件信息")?.info.size;
-                    let padded = size.div_ceil(512) * 512;
-                    report.phase("writing", "正在写入原始镜像", padded, 0.0, 100.0);
-                    write_file(
-                        self.session.as_mut().ok_or("USB 会话已关闭")?,
-                        self.source.as_mut().ok_or("缺少固件文件")?,
-                        0,
-                        size,
-                        self.request.start_sector,
-                        report,
-                    )
-                    .await?;
-                }
-                self.source_unchanged()?;
+                self.flash(report).await?;
+                report.write_state = WriteState::Complete;
                 if self.request.reboot {
                     report.check()?;
                     report.label("rebooting", "写入完成，正在重启设备");
@@ -684,12 +499,11 @@ impl Prepared {
                 }
             }
             OperationKind::Loader => {
-                let size = self.image.as_ref().ok_or("缺少 Loader")?.info.size;
-                let loader = loader::RamLoader::read(
-                    self.source.as_mut().ok_or("缺少 Loader 文件")?,
-                    0,
-                    size,
-                )?;
+                let source = self.loader.as_mut().ok_or("缺少 Loader 文件")?;
+                source.check()?;
+                let size = source.size();
+                let loader = loader::RamLoader::read(&mut source.file, 0, size)?;
+                source.check()?;
                 let total = loader.blobs().map(|b| b.data.len() as u64).sum();
                 report.phase("loading-loader", "正在向 RAM 下载 Loader", total, 0.0, 95.0);
                 upload_loader(
@@ -703,6 +517,8 @@ impl Prepared {
             OperationKind::Backup => self.backup(report).await?,
             OperationKind::Erase => {
                 let sectors = self.request.sectors.ok_or("缺少擦除范围")?;
+                let start = self.request.start_sector.ok_or("缺少擦除地址")?;
+                let batch = self.erase_batch(start, sectors).await?;
                 report.phase(
                     "erasing",
                     &format!("开始擦除：{}", self.erase_target()),
@@ -713,12 +529,10 @@ impl Prepared {
                 let mut done = 0;
                 while done < sectors {
                     report.check()?;
-                    let count = (sectors - done).min(256) as u16;
-                    self.session
-                        .as_mut()
-                        .ok_or("USB 会话已关闭")?
-                        .erase(self.request.start_sector + done, count)
-                        .await?;
+                    let count = (sectors - done).min(batch) as u16;
+                    let session = self.session.as_mut().ok_or("USB 会话已关闭")?;
+                    report.write_state = WriteState::Started;
+                    session.erase(start + done, count).await?;
                     done += u64::from(count);
                     report.advance(u64::from(count) * 512);
                 }
@@ -748,7 +562,7 @@ impl Prepared {
         }
         // prepare checked this non-empty range against the actual capacity.
         let sectors = self.request.sectors.expect("validated erase range");
-        let start = self.request.start_sector;
+        let start = self.request.start_sector.expect("validated erase address");
         if start == 0 && self.capacity == Some(sectors) {
             format!("全部存储（{}）", format_bytes(sectors * 512))
         } else {
@@ -757,19 +571,73 @@ impl Prepared {
         }
     }
 
-    fn source_unchanged(&self) -> Result<(), String> {
-        for entry in &self.writes {
-            check_source(&entry.file, entry.stamp)?;
+    // Only a whole-device eMMC erase opts into rkdeveloptool's 16 MiB batch.
+    // Older Loaders can lack ReadStorage. Discard a failed probe session and
+    // revalidate the original target before falling back to 128 KiB commands.
+    async fn erase_batch(&mut self, start: u64, sectors: u64) -> Result<u64, String> {
+        if start != 0 || Some(sectors) != self.capacity || self.request.partition_name.is_some() {
+            return Ok(256);
         }
-        if let (Some(file), Some(stamp)) = (&self.source, &self.source_stamp) {
-            let meta = file
-                .metadata()
-                .map_err(|e| format!("无法检查源文件：{e}"))?;
-            if (meta.len(), meta.modified().ok()) != *stamp {
-                return Err("源固件文件在操作期间发生变化；已停止".into());
+        let session = self.session.as_mut().ok_or("USB 会话已关闭")?;
+        match session.execute(operation::storage()).await {
+            Ok(StorageIndex::Emmc) => Ok(32 * 1024),
+            Ok(_) => Ok(256),
+            Err(_) => {
+                drop(self.session.take());
+                let target = usb::resolve(&self.target.info.id).await?;
+                let mut session = Session::open(&target).await?;
+                if session.capacity().await? != sectors {
+                    return Err("设备容量已变化，请重新确认擦除范围".into());
+                }
+                self.session = Some(session);
+                Ok(256)
             }
         }
-        Ok(())
+    }
+
+    async fn flash(&mut self, report: &mut Reporter) -> Result<(), String> {
+        // Keep the extraction directory alive until the inspected handles close.
+        let extracted;
+        let mut plan = self.plan.take().ok_or("缺少烧录计划")?;
+        if let FlashPlan::Archive(source, member) = &mut plan {
+            source.check()?;
+            report.phase("extracting", "正在解压所选镜像", 0, 0.0, 0.0);
+            extracted = tokio::task::block_in_place(|| {
+                archive::extract_open(
+                    &mut source.file,
+                    &source.path,
+                    member,
+                    archive::MAX_EXTRACTED_BYTES,
+                    |bytes| {
+                        report.check()?;
+                        report.advance(bytes);
+                        Ok(())
+                    },
+                )
+            })?;
+            source.check()?;
+            let path = extracted.path().to_str().ok_or("解压路径不是有效 UTF-8")?;
+            plan = FlashPlan::from_file(&self.request, path)?;
+            if self.target.info.mode == "maskrom" && !plan.has_loader() {
+                return Err("Maskrom 烧录需要内置 Loader 的 RKFW".into());
+            }
+            plan.validate(&self.request, self.capacity.unwrap_or(1u64 << 32))?;
+            report.label("preflight", &plan.summary(&self.request));
+        }
+        match &mut plan {
+            FlashPlan::Images(entries) => {
+                write_images(
+                    self.session.as_mut().ok_or("USB 会话已关闭")?,
+                    entries,
+                    report,
+                )
+                .await
+            }
+            FlashPlan::Package(source, package) => {
+                self.flash_package(source, package, report).await
+            }
+            FlashPlan::Archive(..) => Err("压缩包尚未解压".into()),
+        }
     }
 
     async fn reconnect(&mut self, report: &mut Reporter) -> Result<u64, String> {
@@ -790,8 +658,23 @@ impl Prepared {
             if Instant::now() >= deadline {
                 break;
             }
-            let matches: Vec<_> = usb::targets()
-                .await?
+            let targets = match tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                usb::targets(),
+            )
+            .await
+            {
+                Ok(Ok(targets)) => targets,
+                Ok(Err(error)) => {
+                    last_error = format!("USB 枚举失败：{error}");
+                    continue;
+                }
+                Err(_) => {
+                    last_error = "USB 枚举超时".into();
+                    break;
+                }
+            };
+            let matches: Vec<_> = targets
                 .into_iter()
                 // PID, serial strings and bcdUSB may change (or stay the same)
                 // when BootROM hands off to firmware. Keep the physical port
@@ -845,12 +728,13 @@ impl Prepared {
         ))
     }
 
-    async fn flash_package(&mut self, report: &mut Reporter) -> Result<(), String> {
-        let package = self
-            .image
-            .as_ref()
-            .and_then(|i| i.package.as_ref())
-            .ok_or("缺少升级包布局")?;
+    async fn flash_package(
+        &mut self,
+        source: &mut Source,
+        package: &Package,
+        report: &mut Reporter,
+    ) -> Result<(), String> {
+        source.check()?;
         report.phase(
             "verifying-package",
             "正在校验升级包 RKCRC-32（写入前必须通过）",
@@ -858,24 +742,18 @@ impl Prepared {
             0.0,
             20.0,
         );
-        firmware::verify_archive(
-            self.source.as_mut().ok_or("缺少升级包文件")?,
-            package,
-            |bytes| {
+        tokio::task::block_in_place(|| {
+            firmware::verify_archive(&mut source.file, package, |bytes| {
                 report.check()?;
                 report.advance(bytes);
                 Ok(())
-            },
-        )?;
+            })
+        })?;
         report.check()?;
-        self.source_unchanged()?;
+        source.check()?;
         let capacity = if self.target.info.mode == "maskrom" {
             let offset = package.loader_offset.ok_or("升级包没有可用的内置 Loader")?;
-            let loader = loader::RamLoader::read(
-                self.source.as_mut().ok_or("缺少升级包文件")?,
-                offset,
-                package.loader_size,
-            )?;
+            let loader = loader::RamLoader::read(&mut source.file, offset, package.loader_size)?;
             let total = loader.blobs().map(|b| b.data.len() as u64).sum();
             report.phase(
                 "loading-loader",
@@ -898,11 +776,6 @@ impl Prepared {
         // Resolve the full persistent plan before changing any flash sector.
         report.check()?;
         self.capacity = Some(capacity);
-        let package = self
-            .image
-            .as_ref()
-            .and_then(|i| i.package.as_ref())
-            .unwrap();
         let disk = gpt::build(&package.parameter, capacity)?;
         let boot = package.parts.iter().find(|p| p.name == "bootloader");
         let idb_range = boot
@@ -927,7 +800,7 @@ impl Prepared {
             .session
             .as_mut()
             .ok_or("USB 会话已关闭")?
-            .idb_write(self.source.as_mut().unwrap(), idb_range.0, idb_range.1)
+            .idb_write(&mut source.file, idb_range.0, idb_range.1)
             .await?;
         checked_range(idb.sector, idb.data.len() as u64 / 512, capacity)?;
         let idb_end = idb.sector + idb.data.len() as u64 / 512;
@@ -940,14 +813,15 @@ impl Prepared {
         {
             return Err("IDB 区域与 GPT/数据分区冲突；未修改设备".into());
         }
-        for part in package.parts.iter().filter(|p| p.name != "bootloader") {
+        let payloads = package.parts.iter().filter(|p| p.name != "bootloader");
+        for part in payloads.clone() {
             let dest = disk
                 .partitions
                 .iter()
                 .find(|p| p.name == part.name)
                 .ok_or_else(|| format!("升级包分区 {} 不在 GPT 中", part.name))?;
             if part.start_sector != Some(dest.start_sector)
-                || part.size.div_ceil(512) > dest.sectors
+                || part.expanded_size.unwrap_or(part.size).div_ceil(512) > dest.sectors
             {
                 return Err(format!(
                     "分区 {} 的镜像大小或地址与 GPT 不一致；未修改设备",
@@ -955,21 +829,32 @@ impl Prepared {
                 ));
             }
         }
-        self.source_unchanged()?;
+        let sparse_bytes = payloads.clone().filter_map(|part| part.expanded_size).sum();
+        let write_base = report.start_expansion(sparse_bytes, 25.0, 15.0);
+        let mut expanded = Vec::new();
+        for part in payloads.clone() {
+            report.check()?;
+            expanded.push(expand_payload(
+                &mut source.file,
+                part.offset,
+                part.size,
+                part.expanded_size,
+                report,
+            )?);
+        }
+        source.check()?;
         let metadata_bytes = (disk.primary.len() + disk.backup.len() + idb.data.len()) as u64;
-        let payload_bytes = package
-            .parts
-            .iter()
-            .filter(|p| p.name != "bootloader")
-            .map(|p| p.size.div_ceil(512) * 512)
+        let payload_bytes = payloads
+            .clone()
+            .map(|p| p.expanded_size.unwrap_or(p.size).div_ceil(512) * 512)
             .sum::<u64>();
         let bytes = metadata_bytes + payload_bytes;
         report.phase(
             "writing-gpt",
             "已完成写入前检查，正在写入 GPT",
             bytes,
-            25.0,
-            75.0,
+            write_base,
+            100.0 - write_base,
         );
         // Backup GPT first: interrupted writes leave the old primary readable.
         write_memory(
@@ -994,20 +879,22 @@ impl Prepared {
             report,
         )
         .await?;
-        for part in package.parts.iter().filter(|p| p.name != "bootloader") {
+        for (part, mut scratch) in payloads.zip(expanded) {
+            source.check()?;
             report.label("writing", &format!("正在写入分区 {}", part.name));
             let start = part.start_sector.ok_or("分区缺少写入地址")?;
+            let offset = if scratch.is_some() { 0 } else { part.offset };
             write_file(
                 self.session.as_mut().ok_or("USB 会话已关闭")?,
-                self.source.as_mut().unwrap(),
-                part.offset,
-                part.size,
+                scratch.as_mut().unwrap_or(&mut source.file),
+                offset,
+                part.expanded_size.unwrap_or(part.size),
                 start,
-                report,
+                Some(report),
             )
             .await?;
         }
-        Ok(())
+        source.check()
     }
 
     async fn backup(&mut self, report: &mut Reporter) -> Result<(), String> {
@@ -1018,20 +905,22 @@ impl Prepared {
             .open(&path)
             .map_err(|e| format!("无法创建备份（不会覆盖现有文件）：{e}"))?;
         let sectors = self.request.sectors.ok_or("缺少备份范围")?;
+        let start = self.request.start_sector.ok_or("缺少备份起始地址")?;
         report.phase("reading", "正在备份所选扇区范围", sectors * 512, 0.0, 100.0);
         let result = async {
+            let mut buffer = vec![0; CHUNK_BYTES];
             let mut done = 0;
             while done < sectors {
                 report.check()?;
                 let count = (sectors - done).min((CHUNK_BYTES / 512) as u64);
-                let mut data = vec![0; count as usize * 512];
+                let data = &mut buffer[..count as usize * 512];
                 self.session
                     .as_mut()
                     .ok_or("USB 会话已关闭")?
-                    .read(self.request.start_sector + done, &mut data)
+                    .read(start + done, data)
                     .await?;
                 output
-                    .write_all(&data)
+                    .write_all(data)
                     .map_err(|e| format!("备份磁盘写入失败：{e}"))?;
                 done += count;
                 report.advance(count * 512);
@@ -1111,24 +1000,149 @@ async fn upload_loader(
     Ok(())
 }
 
+fn expand_payload(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+    expanded: Option<u64>,
+    report: &mut Reporter,
+) -> Result<Option<File>, String> {
+    let Some(expected) = expanded else {
+        return Ok(None);
+    };
+    let (scratch, actual) = tokio::task::block_in_place(|| {
+        firmware::expand_sparse(file, offset, size, expected, |bytes| {
+            report.check()?;
+            if bytes > 0 {
+                report.advance(bytes);
+            }
+            Ok(())
+        })
+    })?;
+    if actual != expected {
+        return Err("sparse 镜像展开长度发生变化".into());
+    }
+    Ok(Some(scratch))
+}
+
+async fn write_images(
+    session: &mut Session,
+    entries: &mut [PlannedWrite],
+    report: &mut Reporter,
+) -> Result<(), String> {
+    // Validate all sparse payloads before the first write, including the last
+    // entry in a batch. Scratch files are released on failure or cancellation.
+    let sparse_bytes = entries.iter().filter_map(|entry| entry.expanded_size).sum();
+    let write_base = report.start_expansion(sparse_bytes, 0.0, 20.0);
+    let mut expanded = Vec::with_capacity(entries.len());
+    let mut total = 0;
+    for entry in entries.iter_mut() {
+        report.check()?;
+        entry.source.check()?;
+        let size = entry.source.size();
+        expanded.push(expand_payload(
+            &mut entry.source.file,
+            0,
+            size,
+            entry.expanded_size,
+            report,
+        )?);
+        total += entry.size().div_ceil(512) * 512;
+    }
+    for entry in entries.iter() {
+        entry.source.check()?;
+    }
+    report.phase(
+        "writing",
+        "正在写入镜像",
+        total,
+        write_base,
+        100.0 - write_base,
+    );
+    for (entry, mut scratch) in entries.iter_mut().zip(expanded) {
+        entry.source.check()?;
+        report.label(
+            "writing",
+            &format!("正在写入 {} · LBA {}", entry.name, entry.start_sector),
+        );
+        let bytes = entry.size();
+        write_file(
+            session,
+            scratch.as_mut().unwrap_or(&mut entry.source.file),
+            0,
+            bytes,
+            entry.start_sector,
+            Some(report),
+        )
+        .await?;
+        entry.source.check()?;
+    }
+    Ok(())
+}
+
+/// Maintenance uses a single-thread runtime without job events. It shares
+/// the same image plan, format checks and sector writer as interactive jobs.
+#[cfg(feature = "maintenance-cli")]
+pub(crate) async fn write_lba_image(
+    session: &mut Session,
+    start: u64,
+    available: u64,
+    path: &Path,
+) -> Result<(), String> {
+    let mut entry = PlannedWrite::open(path, None, start)?;
+    let bytes = entry.size();
+    let end = start.checked_add(available).ok_or("Invalid target range")?;
+    checked_range(start, bytes.div_ceil(512), end)?;
+    let mut scratch = if let Some(expected) = entry.expanded_size {
+        let size = entry.source.size();
+        let (file, actual) =
+            firmware::expand_sparse(&mut entry.source.file, 0, size, expected, |_| Ok(()))?;
+        if expected != actual {
+            return Err("Sparse expanded length changed".into());
+        }
+        Some(file)
+    } else {
+        None
+    };
+    entry.source.check()?;
+    let file = scratch.as_mut().unwrap_or(&mut entry.source.file);
+    write_file(session, file, 0, bytes, start, None).await?;
+    entry.source.check()
+}
+
 async fn write_file(
     session: &mut Session,
     file: &mut File,
     offset: u64,
     size: u64,
     start: u64,
-    report: &mut Reporter,
+    mut report: Option<&mut Reporter>,
 ) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("无法定位固件数据：{e}"))?;
+    let mut buffer = vec![0; CHUNK_BYTES];
     let mut done = 0;
     while done < size {
-        report.check()?;
+        if let Some(r) = &report {
+            r.check()?;
+        }
         let bytes = (size - done).min(CHUNK_BYTES as u64) as usize;
-        let mut data = vec![0; bytes.next_multiple_of(512)];
+        let data = &mut buffer[..bytes.next_multiple_of(512)];
+        data[bytes..].fill(0);
         file.read_exact(&mut data[..bytes])
-            .map_err(|e| format!("固件读取失败：{e}"))?;
-        write_memory(session, start + done / 512, &data, report).await?;
+            .map_err(|e| format!("固件读取失败（已传输 {done} 字节）：{e}"))?;
+        if let Some(r) = &mut report {
+            r.check()?;
+            r.write_state = WriteState::Started;
+        }
+        let lba = start + done / 512;
+        session
+            .write(lba, data)
+            .await
+            .map_err(|e| format!("LBA {lba} 写入未确认：{e}"))?;
+        if let Some(r) = &mut report {
+            r.advance(data.len() as u64);
+        }
         done += bytes as u64;
     }
     Ok(())
@@ -1146,6 +1160,7 @@ async fn write_memory(
     for (index, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
         report.check()?;
         let lba = start + (index * CHUNK_BYTES / 512) as u64;
+        report.write_state = WriteState::Started;
         session.write(lba, chunk).await?;
         report.advance(chunk.len() as u64);
     }

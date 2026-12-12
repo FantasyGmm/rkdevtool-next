@@ -113,9 +113,10 @@ struct StartArgs {
     firmware_path: Option<String>,
     /// Absolute path to a new file for a backup.
     output_path: Option<String>,
-    /// Zero-based LBA, in 512-byte sectors. Omit for package flash, Loader and reset.
+    /// Zero-based LBA in 512-byte sectors. Required even for LBA 0 for RAW
+    /// and sparse (also inside archives). Omit for packages, Loader and reset.
     start_sector: Option<u64>,
-    /// Number of 512-byte sectors. Required for backup/erase; optional bound for RAW flash.
+    /// Number of 512-byte sectors. Required for backup/erase; optional bound for RAW/sparse.
     sectors: Option<u64>,
     /// Reboot after a successful flash (default false). Flash only.
     reboot: Option<bool>,
@@ -123,7 +124,7 @@ struct StartArgs {
     partition_name: Option<String>,
     /// Exact member name from inspect_archive. firmwarePath is the archive itself.
     archive_member: Option<String>,
-    /// 1–128 non-overlapping RAW images. Flash only; replaces firmwarePath and single-target range.
+    /// 1–128 RAW/sparse images with non-overlapping expanded ranges. Replaces firmwarePath.
     writes: Option<Vec<WriteEntry>>,
 }
 
@@ -168,7 +169,9 @@ impl StartArgs {
                 || self.partition_name.is_some()
                 || self.archive_member.is_some()
             {
-                return Err("批量 flash 需要 1–128 个 RAW 条目；不接受单镜像目标参数。".into());
+                return Err(
+                    "批量 flash 需要 1–128 个 RAW / sparse 条目；不接受单镜像目标参数。".into(),
+                );
             }
             for entry in writes {
                 input_file(&entry.path)?;
@@ -185,7 +188,10 @@ impl StartArgs {
             kind,
             firmware_path: self.firmware_path,
             output_path: self.output_path,
-            start_sector: self.start_sector.unwrap_or(0),
+            start_sector: self
+                .start_sector
+                .or((backup || kind == OperationKind::Erase).then_some(0)),
+            expected_plan: None,
             sectors: self.sectors,
             _legacy_verify: None,
             reboot: flash && self.reboot.unwrap_or(false),
@@ -229,10 +235,12 @@ impl Tools {
         description = "List connected Rockchip devices, mode, USB identity, and Loader chip and capacity (bytes)."
     )]
     async fn scan_devices(&self) -> CallToolResult {
-        result(crate::scan(&self.backend).await)
+        result(crate::scan(&self.backend, true).await)
     }
 
-    #[tool(description = "Inspect a local RAW, RKFW, RKAF or MiniLoader file. Does not flash it.")]
+    #[tool(
+        description = "Inspect local RAW, Android sparse, RKFW, RKAF or MiniLoader metadata. Does not flash it."
+    )]
     async fn inspect_firmware(&self, Parameters(args): Parameters<FileArgs>) -> CallToolResult {
         if let Err(error) = input_file(&args.path) {
             return failure(error);
@@ -251,7 +259,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Read Loader diagnostics: Flash ID, flash geometry, Chip ID, capabilities, USB response time or current storage."
+        description = "Read Loader diagnostics: Flash ID, flash geometry, Chip ID, capabilities, TEST_UNIT_READY status or current storage."
     )]
     async fn query_device(&self, Parameters(args): Parameters<QueryArgs>) -> CallToolResult {
         result(advanced::read_query(&self.backend, &args.device_id, &args.query).await)
@@ -272,7 +280,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Request a device job: flash RKFW/RKAF, RAW, archive member, or RAW batch; back up a whole device, partition or LBA range; erase a range or partition; load a RAM Loader, reboot, or enter Maskrom. Use read_partitions for partition ranges; whole device is startSector=0 and sectors=capacity/512. Desktop approval depends on local settings; headless mode only permits flash jobs with --allow-flash. Returns jobId; poll get_operation."
+        description = "Request a device job: flash RKFW/RKAF (omit startSector), RAW/sparse (explicit startSector even for 0), archive member or batch; back up a whole device, partition or LBA range; erase a range or partition; load a RAM Loader, reboot, or enter Maskrom. Use read_partitions for partition ranges; whole device is startSector=0 and sectors=capacity/512. Desktop approval depends on local settings; headless mode only permits flash jobs with --allow-flash. Returns jobId; poll get_operation."
     )]
     async fn start_operation(&self, Parameters(args): Parameters<StartArgs>) -> CallToolResult {
         result(self.start(args).await.map(|id| json!({ "jobId": id })))
@@ -512,39 +520,18 @@ impl Tools {
         if let Some(member) = &request.archive_member {
             message.push_str(&format!("\n压缩包成员：{member:?}"));
         }
-        if let Some(writes) = &request.writes {
-            let mut first = u64::MAX;
-            let mut end = 0;
-            for entry in writes {
-                let count = input_file(&entry.path)?.len().div_ceil(512);
-                if count == 0 {
-                    return Err("批量镜像不能为空。".into());
-                }
-                first = first.min(entry.start_sector);
-                end = end.max(
-                    entry
-                        .start_sector
-                        .checked_add(count)
-                        .ok_or("批量写入范围溢出")?,
-                );
-            }
-            message.push_str(&format!("\n{} 个 RAW 镜像，最小 LBA {}，最大 LBA {}。各条目不一定连续，请在客户端核对文件和地址。",
-                writes.len(), first, end - 1));
-        } else if let Some(sectors) = request.sectors {
-            message.push_str(&format!(
-                "\n起始 LBA：{}，长度：{sectors} 个 512 字节扇区",
-                request.start_sector
-            ));
-        } else if request.kind == OperationKind::Flash {
-            message.push_str(&format!(
-                "\nRAW 从 LBA {} 写入；固件包按自身分区布局写入。",
-                request.start_sector
-            ));
-        }
-        if request.kind == OperationKind::Flash {
+        if flash {
+            let preview = crate::jobs::preview_flash(request.clone()).await?;
+            request.expected_plan = Some(preview.token);
+            message.push('\n');
+            message.push_str(&preview.summary);
             message.push_str(&format!(
                 "\n完成后重启：{}",
                 if request.reboot { "是" } else { "否" }
+            ));
+        } else if let (Some(start), Some(sectors)) = (request.start_sector, request.sectors) {
+            message.push_str(&format!(
+                "\n起始 LBA：{start}，长度：{sectors} 个 512 字节扇区"
             ));
         }
         let approval = self.approve(flash, message).await?;

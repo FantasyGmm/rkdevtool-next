@@ -1,18 +1,15 @@
 import {
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
   Check,
   ChevronDown,
-  Cpu,
   FileArchive,
   FileCode2,
   FileImage,
@@ -32,9 +29,7 @@ import {
   Trash2,
   TriangleAlert,
   Upload,
-  Usb,
   X,
-  Zap,
 } from "lucide-react";
 import {
   api,
@@ -53,9 +48,25 @@ import {
   type PickedFile,
 } from "./demo-files";
 import { inspectBrowserFirmware } from "./browser-files";
+import { deviceDisplayName, deviceKey, modeLabel } from "./device-display";
+import { FlashWorkspace } from "./FlashWorkspace";
+import {
+  describeFirmware,
+  imageRangeError,
+  imageSectorCount,
+  imageWriteSize,
+  isAddressImage,
+  lba,
+  planAddressWrites,
+  size,
+  type AddressRow,
+} from "./flash-images";
 import { McpSettings } from "./McpSettings";
+import { Modal } from "./Modal";
+import { OperationConfirmation, type ConfirmationDraft, type Pending } from "./OperationConfirmation";
 import { UpdateSettings } from "./UpdateSettings";
 import { useAppUpdate, type AppUpdater } from "./useAppUpdate";
+import { useDeviceScanner } from "./useDeviceScanner";
 import { productName as appName, version as appVersion } from "../src-tauri/tauri.conf.json";
 import type {
   DeviceInfo,
@@ -80,23 +91,6 @@ type Preferences = {
   autoInstall: boolean;
 };
 type DialogPreferences = Pick<Preferences, "theme" | "autoUpdate" | "autoInstall">;
-type Pending = {
-  request: OperationRequest;
-  target: DeviceInfo;
-  allowMaskrom?: boolean;
-  label: string;
-  detail: string;
-  file: string | null;
-  options?: DemoTaskOptions;
-  warnings?: string[];
-};
-type AddressRow = {
-  id: number;
-  enabled: boolean;
-  name: string;
-  address: string;
-  file: PickedFile | null;
-};
 type ToolResult = { title: string; values: [string, string][] };
 const operationLabels: Record<OperationKind, string> = {
   flash: "写入固件",
@@ -128,81 +122,13 @@ const jobDisplayTitle = (event: OperationEvent) => {
   if (event.status === "cancelled") return "已停止";
   return operationStageLabels[event.stage] || event.stage;
 };
-const modeLabel = (mode: DeviceInfo["mode"]) =>
-  mode === "maskrom" ? "Maskrom" : mode === "loader" ? "Loader" : "未知模式";
-const size = (bytes: number | null) => {
-  if (bytes === null) return "—";
-  if (bytes === 0) return "0 B";
-  const n = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 4);
-  return (
-    (bytes / 1024 ** n).toFixed(n > 1 ? 2 : 0) +
-    " " +
-    ["B", "KiB", "MiB", "GiB", "TiB"][n]
-  );
-};
 const shortFile = (path: string | null) => path?.split(/[\\/]/).pop() || "—";
-const shortFileLabel = (path: string) =>
-  path.split(" › ").map(shortFile).join(" › ");
-const deviceDisplayName = (device: DeviceInfo | null) => {
-  const model = device?.mode === "loader" ? device.chipModel?.trim() : null;
-  return model ? "Rockchip " + model : device?.name;
-};
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const validSector = (value: string) =>
   value.trim() !== "" &&
   Number.isSafeInteger(Number(value)) &&
   Number(value) >= 0;
-
-function Modal({
-  title,
-  subtitle,
-  children,
-  close,
-  closeDisabled = false,
-  footer,
-}: {
-  title: string;
-  subtitle?: string;
-  children: ReactNode;
-  close: () => void;
-  closeDisabled?: boolean;
-  footer?: ReactNode;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className="modal"
-      aria-labelledby={titleId}
-      onCancel={(e) => {
-        e.preventDefault();
-        close();
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <div className="modal-head">
-        <div>
-          <h2 id={titleId}>{title}</h2>
-          {subtitle && <p>{subtitle}</p>}
-        </div>
-        <button className="icon-button" disabled={closeDisabled} onClick={close} aria-label="关闭">
-          <X size={19} />
-        </button>
-      </div>
-      <div className="modal-body">{children}</div>
-      {footer && <div className="modal-footer">{footer}</div>}
-    </dialog>
-  );
-}
 
 function PreferencesDialog({ saved, savePreferences, updater, applyBlocked, close }: {
   saved: DialogPreferences;
@@ -357,15 +283,22 @@ function PreferencesDialog({ saved, savePreferences, updater, applyBlocked, clos
 export default function App() {
   const [page, setPage] = useState<Page>("flash");
   const pageRef = useRef<Page>(page);
-  pageRef.current = page;
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [selectedId, setSelectedId] = useState("");
+  const pageGeneration = useRef(0);
+  const changePage = (next: Page) => {
+    if (pageRef.current === next) return;
+    pageRef.current = next;
+    pageGeneration.current += 1;
+    setPage(next);
+  };
+  const {
+    devices, scanning, currentDeviceKey, targetRevision,
+    scanInFlight, manualScanRequested, invalidateScan, scan: scanDevices,
+  } = useDeviceScanner();
   const [firmware, setFirmware] = useState<FirmwareInfo | null>(
     demo ? exampleFirmware : null,
   );
   const [archive, setArchive] = useState<ArchiveSelection | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
-  const [scanning, setScanning] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [partitions, setPartitions] = useState<PartitionInfo[]>([]);
   const [reading, setReading] = useState(false);
@@ -391,14 +324,21 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [shortKind, setShortKind] = useState<OperationKind | null>(null);
   const shortKindRef = useRef<OperationKind | null>(null);
-  const [pending, setPending] = useState<Pending | null>(null);
+  const [pending, updatePending] = useState<Pending | null>(null);
+  const pendingRef = useRef<Pending | null>(null);
+  const setPending = useCallback((next: Pending | null) => {
+    pendingRef.current = next;
+    updatePending(next);
+  }, []);
+  const [preparingFlash, setPreparingFlash] = useState(false);
+  const flashPreparation = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [address, setAddress] = useState("0x0");
+  const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [picker, setPicker] = useState<{
     loader: boolean;
-    kind: "raw" | "rkfw" | null;
+    kind: "image" | "rkfw" | null;
   } | null>(null);
   const pickerResolve = useRef<((file: PickedFile | null) => void) | null>(
     null,
@@ -408,7 +348,7 @@ export default function App() {
   );
   const rowSequence = useRef(1);
   const [addressRows, setAddressRows] = useState<AddressRow[]>([
-    { id: 1, enabled: true, name: "镜像 1", address: "0x0", file: null },
+    { id: 1, enabled: true, name: "镜像 1", address: "", file: null },
   ]);
   const [toolResult, setToolResult] = useState<ToolResult | null>(null);
   const [storage, setStorage] = useState(demo ? "eMMC" : "—");
@@ -441,12 +381,10 @@ export default function App() {
     localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(next));
     setPrefs(next);
   };
-  const busy = toolBusy || starting || shortKind !== null ||
+  const busy = toolBusy || preparingFlash || starting || shortKind !== null ||
     job?.status === "running" || mcpJob !== null || mcpStorageBusy;
   // This synchronous reservation belongs to the active operation, not the last render.
   const busyRef = useRef(false);
-  const scanInFlight = useRef<Promise<void> | null>(null);
-  const manualScanRequested = useRef(false);
   const [localActivity, setLocalActivity] = useState(false);
   const localActivityCount = useRef(0);
   const lastUpdateActivity = useRef(Date.now());
@@ -454,12 +392,13 @@ export default function App() {
   const applyBlocked = busy || scanning || reading || inspecting || localActivity ||
     pending !== null || picker !== null || dragging || stopping || mcpStopping;
   // These workflow inputs are not persisted. Do not discard them on an unattended restart.
-  const workflowDraft = !!(firmware || archive) || addressRows.length !== 1 ||
-    addressRows.some((row) => !row.enabled || row.name !== "镜像 1" || row.address !== "0x0" || row.file) ||
+  const workflowDraft = !!(firmware || archive || address) || addressRows.length !== 1 ||
+    addressRows.some((row) => !row.enabled || row.name !== "镜像 1" || row.address !== "" || row.file) ||
     storageChoice !== "emmc" || exportAddress !== "0x0" || exportSectors !== "0x2000" ||
     eraseMode !== "range" || eraseAddress !== "0x0" || eraseSectors !== "0x2000" || !!erasePartition;
   const canApplyUpdate = () => !applyBlocked && !busyRef.current && localActivityCount.current === 0 &&
-    !manualScanRequested.current && mcpJobRef.current === null && !mcpStorageBusyRef.current;
+    !manualScanRequested.current && !flashPreparation.current && !pendingRef.current &&
+    mcpJobRef.current === null && !mcpStorageBusyRef.current;
   const autoInstallBlocked = applyBlocked || settingsOpen || workflowDraft || !eventsReady;
   const updater = useAppUpdate({
     autoDownload: prefs.autoUpdate,
@@ -475,10 +414,13 @@ export default function App() {
   const updateState = updater.state;
   const updateInstalling = updateState.status === "installing" || updateState.status === "restarting";
   const updateFailed = updateState.status === "ready" && !!(updateState.installError || updateState.openError);
-  const deviceWorkBusy = useCallback(
+  const deviceIoBusy = useCallback(
     () => isInstalling() || busyRef.current || mcpJobRef.current !== null || mcpStorageBusyRef.current,
     [isInstalling],
   );
+  // Planning is host-only. Block competing actions, but let polling still
+  // detect a disconnected or changed target while a plan is prepared.
+  const deviceWorkBusy = useCallback(() => flashPreparation.current || deviceIoBusy(), [deviceIoBusy]);
   const runLocalActivity = useCallback(async (action: () => Promise<void>) => {
     if (isInstalling()) return;
     localActivityCount.current += 1;
@@ -490,41 +432,30 @@ export default function App() {
       if (localActivityCount.current === 0) setLocalActivity(false);
     }
   }, [isInstalling]);
-  const scanGeneration = useRef(0);
-  const lastScanError = useRef("");
   const logsBody = useRef<HTMLDivElement>(null);
   const followLogs = useRef(true);
   const logAnchor = useRef<{ id: string; offset: number } | null>(null);
   const multipleDevices = devices.length > 1;
   const device = devices.length === 1 ? devices[0] : null;
-  const deviceKey = selectedId + ":" + (device?.mode || "none");
-  const currentDeviceKey = useRef(deviceKey);
-  currentDeviceKey.current = deviceKey;
   const loaderMode = device?.mode === "loader";
   const canFlashFromMaskrom = device?.mode === "maskrom" && !archive &&
     firmware?.kind === "rkfw" && firmware.hasEmbeddedLoader;
-  const chipModel = loaderMode ? device?.chipModel?.trim() : null;
   const deviceTitle = deviceDisplayName(device);
-  const isRaw = firmware?.kind === "raw";
   const browserFile = !native && !!firmware?.path.startsWith("browser-file/");
   const longTask = starting || !!job;
-  const rawAddressError = isRaw && !validSector(address)
-    ? "请输入非负整数扇区地址，例如 0x0 或 32768。"
-    : isRaw && firmware && device?.capacity != null &&
-        Number(address) * 512 + firmware.size > device.capacity
-      ? "镜像写入范围超出当前设备容量。" : null;
-  const fileName = archive
-    ? archive.name + (archive.selected ? " › " + archive.selected : "")
-    : firmware?.name;
-  const filePath = archive
-    ? archive.path + (archive.selected ? " › " + archive.selected : "")
-    : firmware?.path;
-  const selectedAddressRows = addressRows.filter((row) => row.enabled);
-  const addressReady =
-    selectedAddressRows.length > 0 &&
-    selectedAddressRows.every(
-      (row) => row.file?.info?.kind === "raw" && validSector(row.address),
-    );
+  const capacity = device?.capacity ?? null;
+  const requiresAddress = isAddressImage(firmware);
+  const startSector = lba(address);
+  const writeBytes = requiresAddress && firmware ? imageWriteSize(firmware) : null;
+  const writeSectors = imageSectorCount(writeBytes);
+  const flashAddressError = (() => {
+    if (!archive && !requiresAddress) return null;
+    if (address.trim() && startSector === null) return "请输入十进制或十六进制的非负整数扇区地址，例如 0x0 或 32768。";
+    if (requiresAddress && writeSectors === null) return "无法确定镜像写入大小。";
+    if (archive && firmware?.kind === "rkfw" && startSector !== null) return "此成员是固件包，请清空起始扇区。";
+    return startSector === null ? null : imageRangeError(startSector, writeSectors ?? 1, capacity);
+  })();
+  const addressPlan = planAddressWrites(addressRows, capacity);
 
   const appendLog = useCallback(
     (line: Omit<LogLine, "id">) => {
@@ -547,54 +478,14 @@ export default function App() {
     [addLog],
   );
   const scan = useCallback(
-    async (manual = false) => {
-      if (deviceWorkBusy()) return;
-      if (manual) {
-        manualScanRequested.current = true;
-        setScanning(true);
-      }
-      if (scanInFlight.current) return scanInFlight.current;
-      const generation = scanGeneration.current;
-      const attempt = (async () => {
-        try {
-          const found = await api.scan();
-          if (generation !== scanGeneration.current || deviceWorkBusy()) return;
-          lastScanError.current = "";
-          setDevices(found);
-          setSelectedId(found.length === 1 ? found[0].id : "");
-          if (manualScanRequested.current)
-            addLog(
-              found.length
-                ? "发现 " + found.length + " 台设备"
-                : "未发现设备，请检查 USB 连接与设备模式",
-            );
-        } catch (e) {
-          const message = errorText(e);
-          // Gate contention is a deferred scan, not a failed USB enumeration.
-          if (message.trim() === "设备任务运行中，扫描已暂停") return;
-          if (generation !== scanGeneration.current || deviceWorkBusy()) {
-            addLog(message, "error");
-            return;
-          }
-          if (manualScanRequested.current || message !== lastScanError.current) fail(message);
-          lastScanError.current = message;
-        } finally {
-          scanInFlight.current = null;
-          manualScanRequested.current = false;
-          setScanning(false);
-        }
-      })();
-      scanInFlight.current = attempt;
-      await attempt;
-    },
-    [addLog, fail, deviceWorkBusy],
+    (manual = false) => scanDevices(manual, { deviceWorkBusy: deviceIoBusy, report: addLog, fail }),
+    [addLog, fail, deviceIoBusy, scanDevices],
   );
   const beginDeviceWork = useCallback(() => {
     // Reserve synchronously so polling cannot race the pending scan or USB call.
     busyRef.current = true;
-    scanGeneration.current += 1;
-    return scanInFlight.current;
-  }, []);
+    return invalidateScan();
+  }, [invalidateScan]);
 
   useEffect(() => {
     void scan();
@@ -667,7 +558,7 @@ export default function App() {
         const previous = mcpJobRef.current;
         if (event.status === "running") {
           if (previous?.jobId !== event.jobId) {
-            scanGeneration.current += 1;
+            invalidateScan();
             invalidatePartitions();
             setMcpStopping(false);
           }
@@ -708,7 +599,7 @@ export default function App() {
       disposed = true;
       listeners.forEach((unlisten) => unlisten());
     };
-  }, [appendLog, fail, scan]);
+  }, [appendLog, fail, invalidateScan, scan, setPending]);
   useEffect(() => {
     if (job?.status !== "completed") return;
     const timer = setTimeout(
@@ -725,7 +616,7 @@ export default function App() {
     setErasePartition("");
     setToolResult(null);
     setStorage(demo ? "eMMC" : "—");
-  }, [selectedId, device?.mode]);
+  }, [device?.id, device?.mode]);
   useEffect(() => {
     const media = matchMedia("(prefers-color-scheme: dark)");
     const update = () => {
@@ -792,7 +683,7 @@ export default function App() {
   };
   const pickFile = async (
     loader = false,
-    kind: "raw" | "rkfw" | null = null,
+    kind: "image" | "rkfw" | null = null,
   ): Promise<PickedFile | null> => {
     if (native) {
       const path = await api.chooseFile(loader);
@@ -805,9 +696,9 @@ export default function App() {
   };
   const acceptFirmware = useCallback(
     async (picked: PickedFile) => {
-      if (busyRef.current) return;
+      if (deviceWorkBusy() || pendingRef.current) return;
       setError(null);
-      setAddress("0x0");
+      setAddress("");
       if (native && isArchive(picked.path)) {
         setInspecting(true); setFirmware(null); setArchive(null);
         try {
@@ -815,7 +706,7 @@ export default function App() {
           const entries = info.entries.map((entry) => ({ name: entry.name, size: entry.size ?? 0 }));
           const selected = entries.length === 1 ? entries[0].name : null;
           setArchive({ path: info.path, name: picked.name, size: picked.size, kind: info.format === "zip" ? "container" : "stream", entries, selected, sample: false });
-          setArchiveOpen(!selected); addLog("已读取压缩包目录 · " + entries.length + " 个镜像；开始后解压并检查格式");
+          setArchiveOpen(!selected); addLog("已读取压缩包目录 · " + entries.length + " 个镜像");
         } catch (e) { fail(errorText(e)); }
         finally { setInspecting(false); }
         return;
@@ -849,7 +740,7 @@ export default function App() {
       try {
         const info = picked.info || (await api.inspect(picked.path));
         setFirmware(info);
-        addLog("已选择 " + info.name + " · " + size(info.size));
+        addLog("已选择 " + info.name + " · " + describeFirmware(info));
       } catch (e) {
         setFirmware(null);
         fail(errorText(e));
@@ -857,7 +748,7 @@ export default function App() {
         setInspecting(false);
       }
     },
-    [addLog, fail],
+    [addLog, fail, deviceWorkBusy],
   );
   useEffect(() => {
     if (!native) return;
@@ -867,7 +758,8 @@ export default function App() {
       .then(async ({ getCurrentWebview }) => {
         const fn = await getCurrentWebview().onDragDropEvent((event) => {
           noteUpdateActivity();
-          if (isInstalling() || pageRef.current !== "flash") { setDragging(false); return; }
+          if (deviceWorkBusy() || pendingRef.current || localActivityCount.current ||
+            pageRef.current !== "flash") { setDragging(false); return; }
           if (event.payload.type === "over") setDragging(true);
           if (event.payload.type === "leave") setDragging(false);
           if (event.payload.type === "drop") {
@@ -886,9 +778,9 @@ export default function App() {
       disposed = true;
       unsubscribe?.();
     };
-  }, [acceptFirmware, fail, isInstalling, noteUpdateActivity, runLocalActivity]);
+  }, [acceptFirmware, deviceWorkBusy, fail, noteUpdateActivity, runLocalActivity]);
   const acceptBrowserFile = async (file: File) => {
-    if (busyRef.current) return;
+    if (deviceWorkBusy() || pendingRef.current || localActivityCount.current > 1) return;
     setInspecting(true);
     try {
       const info = await inspectBrowserFirmware(file);
@@ -900,6 +792,7 @@ export default function App() {
     } finally { setInspecting(false); }
   };
   const chooseFirmware = () => runLocalActivity(async () => {
+    if (deviceWorkBusy() || pendingRef.current || localActivityCount.current > 1) return;
     try {
       const picked = await pickFile();
       if (picked) await acceptFirmware(picked);
@@ -907,12 +800,26 @@ export default function App() {
       fail(errorText(e));
     }
   });
+  const clearFirmware = () => {
+    if (deviceWorkBusy() || pendingRef.current) return;
+    setFirmware(null);
+    setArchive(null);
+    setAddress("");
+  };
+  const selectArchiveMember = (name: string) => {
+    if (!archive || deviceWorkBusy() || pendingRef.current) return;
+    const updated = { ...archive, selected: name };
+    setArchive(updated);
+    setFirmware(native ? null : imageFromArchive(updated, name));
+    setAddress("");
+    setArchiveOpen(false);
+  };
   const requestFor = (kind: OperationKind): OperationRequest => ({
-    deviceId: selectedId,
+    deviceId: device?.id ?? "",
     kind,
     firmwarePath: null,
     outputPath: null,
-    startSector: 0,
+    startSector: null,
     sectors: null,
     reboot: false,
     confirmed: false,
@@ -924,6 +831,9 @@ export default function App() {
     if (deviceWorkBusy()) return;
     if (request.deviceId && (devices.length !== 1 || devices[0].id !== request.deviceId)) {
       fail("请仅连接一台目标设备，重新确认后操作。"); return;
+    }
+    if (native && request.kind === "flash" && !request.expectedPlan) {
+      fail("缺少已确认的写入计划，请重新生成后再试。"); return;
     }
     if (!eventsReady) { fail("任务事件尚未就绪，请稍后重试。"); return; }
     setError(null);
@@ -976,75 +886,100 @@ export default function App() {
       fail(errorText(e));
     }
   });
-  const prepare = (
-    kind: "flash" | "backup" | "erase",
-    partition?: PartitionInfo,
-  ) => runLocalActivity(async () => {
-    const loadEmbeddedLoader = kind === "flash" && !partition && canFlashFromMaskrom;
-    if (!device || busy || (!loaderMode && !loadEmbeddedLoader)) return;
+  const withFlashPreparation = async (
+    target: DeviceInfo,
+    build: () => ConfirmationDraft | null | Promise<ConfirmationDraft | null>,
+  ) => {
+    const key = deviceKey(target);
+    if (deviceWorkBusy() || pendingRef.current || currentDeviceKey.current !== key ||
+      localActivityCount.current || manualScanRequested.current || !eventsReady) return;
+    const partitionRevision = partitionGeneration.current;
+    const pageRevision = pageGeneration.current;
+    const revision = targetRevision.current;
+    const isCurrent = () =>
+      targetRevision.current === revision && partitionGeneration.current === partitionRevision &&
+      pageGeneration.current === pageRevision && !pendingRef.current &&
+      !mcpJobRef.current && !mcpStorageBusyRef.current;
+    flashPreparation.current = true;
+    setPreparingFlash(true);
+    setError(null);
+    try {
+      const draft = await build();
+      if (!draft || !isCurrent()) return;
+      const plan = native ? await api.previewFlash(draft.request) : undefined;
+      if (!isCurrent()) return;
+      if (native && (!plan?.token || !plan.summary.trim())) throw new Error("未获得可确认的写入计划。");
+      setPending({ ...draft, target: { ...target }, targetRevision: revision, plan });
+    } catch (e) {
+      if (isCurrent()) fail(errorText(e));
+    } finally {
+      flashPreparation.current = false;
+      setPreparingFlash(false);
+    }
+  };
+
+  const prepareFlash = (partition?: PartitionInfo) => {
+    if (!device || (partition ? !loaderMode : !ready)) return;
+    return withFlashPreparation(device, async () => {
+      const request = requestFor("flash");
+      if (partition) {
+        const picked = await pickFile(false, "image");
+        if (!picked) return null;
+        if (isArchive(picked.path)) throw new Error("请先解压文件，再选择要写入的镜像。");
+        const info = picked.info || (await api.inspect(picked.path));
+        if (!isAddressImage(info)) throw new Error("分区写入请选择 RAW 或 Android sparse 镜像；固件包请在烧录页写入。");
+        const bytes = imageWriteSize(info);
+        const sectors = imageSectorCount(bytes);
+        if (bytes === null || sectors === null) throw new Error("无法确定镜像写入大小。");
+        if (sectors > partition.sectors) throw new Error("镜像写入大小超出目标分区容量。");
+        const rangeError = imageRangeError(partition.startSector, sectors, capacity);
+        if (rangeError) throw new Error(rangeError);
+        request.firmwarePath = picked.path;
+        request.startSector = partition.startSector;
+        request.sectors = partition.sectors;
+        request.partitionName = partition.name;
+        return {
+          request, label: operationLabels.flash, file: picked.path,
+          detail: partition.name + " · LBA " + partition.startSector +
+            "–" + (partition.startSector + sectors - 1) + " · 写入 " + size(bytes),
+          options: demo ? { bytesTotal: bytes } : undefined,
+          warnings: info.warnings,
+        };
+      }
+
+      const archiveMember = archive?.selected;
+      const path = archiveMember ? archive?.path : firmware?.path;
+      if (!path) return null;
+      request.firmwarePath = path;
+      request.startSector = requiresAddress || archiveMember ? startSector : null;
+      request.reboot = prefs.reboot;
+      if (archiveMember) request.archiveMember = archiveMember;
+      const file = archiveMember ? path + " › " + archiveMember : path;
+      const detail = startSector !== null
+        ? "起始扇区 LBA " + startSector + (writeBytes === null ? " · 解压后检查镜像大小" : " · 写入 " + size(writeBytes))
+        : "按固件包布局写入" + (firmware?.partitions.length ? "：" + firmware.partitions.map((p) => p.name).join("、") : "。");
+      return {
+        request, label: operationLabels.flash, file, detail,
+        allowMaskrom: canFlashFromMaskrom,
+        options: demo ? { embeddedLoader: canFlashFromMaskrom, archive: !!archiveMember, bytesTotal: writeBytes ?? firmware?.size } : undefined,
+        warnings: archiveMember && native
+          ? ["解压后将再次检查实际格式和写入范围；检查通过前不会写入。"]
+          : firmware?.warnings,
+      };
+    });
+  };
+
+  const prepare = (kind: "backup" | "erase", partition?: PartitionInfo) => runLocalActivity(async () => {
+    if (!device || deviceWorkBusy() || !loaderMode) return;
     const request = requestFor(kind);
     if (partition) request.partitionName = partition.name;
-    let file: string | null = null;
-    let detail = "";
-    let options: DemoTaskOptions | undefined;
     try {
-      if (kind === "flash") {
-        if (partition) {
-          const picked = await pickFile(false, "raw");
-          if (!picked) return;
-          if (isArchive(picked.path)) {
-            fail("请先解压文件，再选择要写入的镜像。");
-            return;
-          }
-          const info = picked.info || (await api.inspect(picked.path));
-          if (info.kind !== "raw") {
-            fail("分区写入请选择原始镜像；固件包请在烧录页写入。");
-            return;
-          }
-          if (info.size > partition.size) {
-            fail("镜像大于目标分区，不能写入。");
-            return;
-          }
-          file = picked.path;
-          request.firmwarePath = file;
-          request.startSector = partition.startSector;
-          request.sectors = partition.sectors;
-          detail = partition.name + " · LBA " + partition.startSector +
-            "–" + (partition.startSector + Math.ceil(info.size / 512) - 1) +
-            " · 写入 " + size(info.size);
-        } else {
-          if (native && archive) {
-            if (!archive.selected) return;
-            request.firmwarePath = archive.path;
-            request.archiveMember = archive.selected;
-            request.reboot = prefs.reboot;
-            setPending({ request, target: { ...device }, label: operationLabels.flash,
-              detail: "解压后检查实际格式：固件包按其分区布局写入，RAW 镜像从 LBA 0 写入。",
-              file: archive.path + " › " + archive.selected,
-              warnings: ["解压、格式及容量检查在确认后执行；检查通过前不会写入设备。"] });
-            return;
-          }
-          if (!firmware || firmware.kind === "loader") return;
-          if (rawAddressError) {
-            fail(rawAddressError);
-            return;
-          }
-          file = filePath || firmware.path;
-          request.firmwarePath = file;
-          request.startSector = isRaw ? Number(address) : 0;
-          request.reboot = prefs.reboot;
-          detail = isRaw
-            ? "起始扇区 " + address + " · " + size(firmware.size)
-            : "按固件布局写入：" + (firmware.partitions.map((p) => p.name).join("、") || "以解析后的写入计划为准");
-          if (demo && loadEmbeddedLoader) options = { embeddedLoader: true };
-          if (archive) options = { archive: true };
-        }
-      } else if (kind === "backup") {
+      if (kind === "backup") {
         if (!partition && !device.capacity) {
           fail("未读取到容量，请先读取分区。");
           return;
         }
-        file = await api.chooseSave(
+        const file = await api.chooseSave(
           (partition?.name || device.chip || "device") + "-backup.img",
         );
         if (!file) return;
@@ -1054,21 +989,17 @@ export default function App() {
           partition?.sectors || Math.floor(device.capacity! / 512);
         await submit(request);
         return;
-      } else {
-        if (!partition) return;
-        request.startSector = partition.startSector;
-        request.sectors = partition.sectors;
-        detail = partition.name + " · " + size(partition.size);
       }
+      if (!partition) return;
+      request.startSector = partition.startSector;
+      request.sectors = partition.sectors;
       setPending({
         request,
         target: { ...device },
-        allowMaskrom: loadEmbeddedLoader,
+        targetRevision: targetRevision.current,
         label: operationLabels[kind],
-        detail,
-        file,
-        options,
-        warnings: kind === "flash" && !partition ? firmware?.warnings : [],
+        detail: partition.name + " · " + size(partition.size),
+        file: null,
       });
     } catch (e) {
       fail(errorText(e));
@@ -1111,16 +1042,17 @@ export default function App() {
       rows.map((row) => (row.id === id ? { ...row, ...value } : row)),
     );
   const chooseRowFile = (row: AddressRow) => runLocalActivity(async () => {
+    if (deviceWorkBusy() || localActivityCount.current > 1) return;
     try {
-      const picked = await pickFile(false, "raw");
+      const picked = await pickFile(false, "image");
       if (!picked) return;
       if (isArchive(picked.path)) {
         fail("请为地址条目选择解压后的镜像。");
         return;
       }
       const info = picked.info || (await api.inspect(picked.path));
-      if (info.kind !== "raw") {
-        fail("按地址写入请选择原始镜像；固件包请在烧录页写入。");
+      if (!isAddressImage(info)) {
+        fail("按地址写入请选择 RAW 或 Android sparse 镜像；固件包请在烧录页写入。");
         return;
       }
       changeRow(row.id, { file: { ...picked, info } });
@@ -1129,25 +1061,16 @@ export default function App() {
     }
   });
   const prepareAddressWrite = () => {
-    if ((!native && !demo) || !device || !loaderMode || busy || !addressReady) return;
-    const rows = selectedAddressRows;
-    const request = {
-      ...requestFor("flash"),
-      firmwarePath: null,
-      writes: rows.map((row) => ({ name: row.name, path: row.file!.path, startSector: Number(row.address) })),
-      reboot: prefs.reboot,
-    };
-    const stages = rows.map((row) => "写入 " + (row.name || row.file!.name));
-    setPending({
-      request,
-      target: { ...device },
+    if ((!native && !demo) || !device || !loaderMode || !addressPlan.writes) return;
+    const { writes, ranges, bytesTotal } = addressPlan;
+    return withFlashPreparation(device, () => ({
+      request: { ...requestFor("flash"), writes, reboot: prefs.reboot },
       label: "按地址写入",
-      detail: rows
-        .map((row) => (row.name || row.file!.name) + " @ " + row.address)
-        .join("；"),
+      detail: ranges.map(({ name, start, end, bytes }) =>
+        name + " · LBA " + start + "–" + (end - 1) + " · " + size(bytes)).join("\n"),
       file: null,
-      options: demo ? { label: "按地址写入", stages } : undefined,
-    });
+      options: demo ? { label: "按地址写入", bytesTotal, stages: writes.map(({ name }) => "写入 " + name) } : undefined,
+    }));
   };
   const showInformation = async (title: string) => {
     if ((!native && !demo) || !device || deviceWorkBusy()) return;
@@ -1157,7 +1080,7 @@ export default function App() {
         "Flash 信息": "flashInfo",
         "Chip 信息": "chipInfo",
         Capability: "capability",
-        "测试设备": "testDevice",
+        "检测就绪": "testDevice",
         "当前存储": "currentStorage",
       };
       const key = currentDeviceKey.current;
@@ -1195,9 +1118,9 @@ export default function App() {
         ["存储切换", "支持"],
         ["直接 LBA", "支持"],
       ],
-      测试设备: [
-        ["连接", "正常"],
-        ["响应时间", "2 ms"],
+      检测就绪: [
+        ["命令", "TEST_UNIT_READY"],
+        ["设备状态", "就绪（模拟）"],
       ],
       当前存储: [["存储介质", storage]],
     };
@@ -1263,7 +1186,7 @@ export default function App() {
         ? "擦除范围超出当前设备容量。" : null;
   const eraseAllReady = !!device?.capacity && Number.isSafeInteger(device.capacity / 512);
   const prepareErase = () => {
-    if (!device || !loaderMode || busy) return;
+    if (!device || !loaderMode || deviceWorkBusy() || pendingRef.current) return;
     if (eraseMode === "partition") {
       if (currentErasePartition) void prepare("erase", currentErasePartition);
       return;
@@ -1275,6 +1198,7 @@ export default function App() {
     setPending({
       request: { ...requestFor("erase"), startSector: start, sectors: count },
       target: { ...device },
+      targetRevision: targetRevision.current,
       label: eraseMode === "all" ? "擦除全部" : "按地址擦除",
       detail: "LBA " + start + "–" + (start + count - 1) + " · " + size(count * 512),
       file: null,
@@ -1282,13 +1206,15 @@ export default function App() {
     });
   };
   const ready =
-    !!device &&
+    (native || demo) && !!device &&
     (loaderMode || canFlashFromMaskrom) &&
     ((!!firmware && firmware.kind !== "loader") || (native && !!archive?.selected)) &&
     (!archive || archive.sample || native) &&
+    !scanning &&
     !inspecting &&
     !reading &&
-    !rawAddressError &&
+    !flashAddressError &&
+    (!requiresAddress || startSector !== null) &&
     !browserFile &&
     eventsReady;
   const visibleLogs =
@@ -1314,6 +1240,18 @@ export default function App() {
   const statusTitle = showTaskStatus
     ? starting ? "准备任务" : job && jobDisplayTitle(job)
     : error ? "操作失败" : "连接提示";
+  const canConfirm = (active: Pending) =>
+    !deviceWorkBusy() && targetRevision.current === active.targetRevision &&
+    currentDeviceKey.current === deviceKey(active.target) &&
+    (active.target.mode === "loader" || (active.target.mode === "maskrom" && !!active.allowMaskrom)) &&
+    (!native || active.request.kind !== "flash" || !!active.plan?.token);
+  const confirmPending = () => {
+    const active = pendingRef.current;
+    if (!active || !canConfirm(active)) return;
+    setPending(null);
+    const request = active.plan ? { ...active.request, expectedPlan: active.plan.token } : active.request;
+    void submit(request, active.options);
+  };
 
   return (
     <div className="app-shell">
@@ -1337,7 +1275,7 @@ export default function App() {
               aria-selected={page === key}
               aria-controls="workspace"
               className={page === key ? "selected" : ""}
-              onClick={() => setPage(key)}
+              onClick={() => changePage(key)}
             >
               {label}
             </button>
@@ -1351,14 +1289,16 @@ export default function App() {
               {updateState.status === "restarting" ? "即将重启" : "正在准备安装"}
             </span>
           ) : (updateState.status === "ready" || updateState.status === "opening") && (
-            <button className="update-notice" onClick={() => setSettingsOpen(true)}>
+            <button className="update-notice" disabled={preparingFlash} onClick={() => {
+              if (!flashPreparation.current) setSettingsOpen(true);
+            }}>
               <ArrowDownToLine size={15} /> {updateFailed ? "更新待处理" : "更新已下载"}
             </button>
           )}
           <button
             className="icon-button"
-            disabled={updateInstalling}
-            onClick={() => { if (!isInstalling()) setSettingsOpen(true); }}
+            disabled={updateInstalling || preparingFlash}
+            onClick={() => { if (!isInstalling() && !flashPreparation.current) setSettingsOpen(true); }}
             aria-label="偏好设置"
             title="偏好设置"
           >
@@ -1374,6 +1314,11 @@ export default function App() {
         inert={updateInstalling}
       >
         <div className="workspace-content">
+        {preparingFlash && (
+          <div className="panel flash-preparing" role="status">
+            <LoaderCircle size={16} className="spin" /> 正在准备写入计划…
+          </div>
+        )}
         {(mcpJob || mcpStorageBusy) && (
           <section className="panel mcp-activity" aria-label="MCP 任务">
             <div>
@@ -1395,263 +1340,27 @@ export default function App() {
           </section>
         )}
         {page === "flash" && (
-          <div className="flash-workspace">
-            <div className="flash-panels">
-            <section className="panel device-panel" aria-label="目标设备">
-              <div className="panel-heading">
-                <h2>目标设备</h2>
-                <button
-                  className="text-button"
-                  onClick={() => void scan(true)}
-                  disabled={busy || scanning}
-                >
-                  <RefreshCw size={14} className={scanning ? "spin" : ""} />
-                  {scanning ? "扫描中" : "刷新"}
-                </button>
-              </div>
-              <div className="device-main">
-                <div className="field-icon">
-                  <Usb size={22} />
-                </div>
-                <div className="device-selection">
-                  <strong className="single-device-name" title={deviceTitle}>
-                    {device ? deviceTitle : multipleDevices ? "请断开多余设备" : "未连接设备"}
-                  </strong>
-                </div>
-                {device && (
-                  <>
-                    <span
-                      className={
-                        "mode-badge" +
-                        (device.mode === "maskrom" ? " amber" : "")
-                      }
-                    >
-                      {modeLabel(device.mode)}
-                    </span>
-                    {device.mode === "maskrom" && (
-                      <button
-                        className="button secondary"
-                        disabled={busy || reading}
-                        onClick={() => void loadLoader()}
-                      >
-                        {shortKind === "loader" ? (
-                          <LoaderCircle size={15} className="spin" />
-                        ) : (
-                          <PlugZap size={15} />
-                        )}
-                        {shortKind === "loader" ? "加载中…" : "加载 Loader"}
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-              <div className="device-details-section">
-                <dl className="device-details" aria-label="设备详情">
-                  <div>
-                    <dt>Chip ID</dt>
-                    <dd title={chipModel || device?.chip || undefined}>{chipModel || device?.chip || "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>USB 标识</dt>
-                    <dd title={device ? `${device.vid}:${device.pid}` : undefined}>{device ? `${device.vid}:${device.pid}` : "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>存储容量</dt>
-                    <dd>{size(device?.capacity ?? null)}</dd>
-                  </div>
-                  <div className="device-connection-detail">
-                    <dt>连接位置</dt>
-                    <dd title={device?.connection}>{device?.connection || "—"}</dd>
-                  </div>
-                </dl>
-              </div>
-            </section>
-            <section className="panel firmware-panel" aria-label="固件文件">
-              <div className="panel-heading">
-                <h2>固件文件</h2>
-                <label className="raw-address" title={!isRaw ? "仅用于 RAW 镜像；固件包按自身布局写入" : undefined}>
-                  <span>起始扇区（LBA）</span>
-                  <input
-                    aria-label="起始扇区"
-                    className="address-input"
-                    value={address}
-                    aria-invalid={!inspecting && !!rawAddressError}
-                    aria-describedby={!inspecting && rawAddressError ? "raw-address-error" : undefined}
-                    onChange={(e) => setAddress(e.target.value)}
-                    disabled={busy || inspecting || !isRaw}
-                  />
-                </label>
-              </div>
-              <div
-                className={
-                  "file-drop" +
-                  (fileName ? " has-file" : "") +
-                  (dragging ? " dragging" : "")
-                }
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (!busy) setDragging(true);
-                }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragging(false);
-                  if (!native && !busy) {
-                    const files = e.dataTransfer.files;
-                    if (files.length !== 1) fail("一次请拖入一个固件文件。");
-                    else void acceptBrowserFile(files[0]);
-                  }
-                }}
-              >
-                <div className="field-icon">
-                  {inspecting ? (
-                    <LoaderCircle size={22} className="spin" />
-                  ) : archive ? (
-                    <FileArchive size={22} />
-                  ) : (
-                    <FileImage size={22} />
-                  )}
-                </div>
-                <div className="file-description">
-                  <h3 title={fileName}>
-                    {inspecting
-                      ? "正在读取文件…"
-                      : fileName || "选择或拖入固件"}
-                  </h3>
-                  {fileName && (
-                    <p>
-                      {archive
-                        ? (archive.size ? size(archive.size) + " · " : "") +
-                          (archive.kind === "stream" ? "压缩镜像" : "压缩包")
-                        : firmware
-                          ? size(firmware.size) +
-                            " · " +
-                            (firmware.kind === "rkfw"
-                              ? "Rockchip 固件"
-                              : firmware.kind === "loader"
-                                ? "Loader"
-                                : "磁盘镜像")
-                          : ""}
-                    </p>
-                  )}
-                </div>
-                <button
-                  className="button secondary"
-                  disabled={busy || inspecting}
-                  onClick={() => void chooseFirmware()}
-                >
-                  <FolderOpen size={15} />
-                  {fileName ? "更换…" : "选择文件…"}
-                </button>
-                {fileName && (
-                  <button
-                    className="icon-button"
-                    aria-label="移除固件"
-                    title="移除固件"
-                    disabled={busy || inspecting}
-                    onClick={() => {
-                      setFirmware(null);
-                      setArchive(null);
-                    }}
-                  >
-                    <X size={16} />
-                  </button>
-                )}
-              </div>
-              {browserFile && <div className="inline-unavailable">已读取本地文件头 · 浏览器仅预览识别结果，实际烧录请使用桌面应用。</div>}
-              {archive &&
-                (archive.sample || native ? (
-                  <details
-                    className="archive-contents"
-                    open={archiveOpen}
-                    onToggle={(e) => setArchiveOpen(e.currentTarget.open)}
-                  >
-                    <summary className="archive-heading">
-                      <span>
-                        {archive.kind === "stream" ? "目标镜像" : "包内文件"}
-                      </span>
-                      {!archive.selected && <span>选择一个镜像</span>}
-                      <ChevronDown size={14} />
-                    </summary>
-                    {archive.entries.map((entry) => {
-                      const selectable = /\.img$/i.test(entry.name);
-                      return (
-                        <label
-                          key={entry.name}
-                          className={
-                            "archive-entry" +
-                            (!selectable ? " unavailable" : "")
-                          }
-                        >
-                          <input
-                            type="radio"
-                            name="archive-image"
-                            checked={archive.selected === entry.name}
-                            disabled={!selectable || busy}
-                            onChange={() => {
-                              const updated = {
-                                ...archive,
-                                selected: entry.name,
-                              };
-                              setArchive(updated);
-                              setFirmware(native ? null : imageFromArchive(updated, entry.name));
-                              setArchiveOpen(false);
-                            }}
-                          />
-                          {selectable ? (
-                            <FileImage size={15} />
-                          ) : (
-                            <FileCode2 size={15} />
-                          )}
-                          <span title={entry.name}>{entry.name}</span>
-                          <small>{entry.size ? size(entry.size) : "解压后确认"}</small>
-                        </label>
-                      );
-                    })}
-                  </details>
-                ) : (
-                  <div className="inline-unavailable">
-                    压缩包写入尚未接入，请选择解压后的镜像。
-                  </div>
-                ))}
-              {firmware && !inspecting && (
-                <>
-                  {rawAddressError && <p id="raw-address-error" className="field-error">{rawAddressError}</p>}
-                  {firmware.warnings.length > 0 && <div className="firmware-warnings" role="status">
-                    <TriangleAlert size={15} /><div>{firmware.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</div>
-                  </div>}
-                </>
-              )}
-            </section>
-            </div>
-            {!showTaskStatus && <section className="flash-action" aria-label="烧录选项与操作">
-              <div className="write-options">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={prefs.reboot}
-                    disabled={busy}
-                    onChange={(e) => {
-                      try { savePreferences({ reboot: e.target.checked }); }
-                      catch (error) { fail(errorText(error)); }
-                    }}
-                  />
-                  完成后重启
-                </label>
-              </div>
-              <button
-                className="button primary start-button"
-                disabled={!ready || busy}
-                title={
-                  device?.mode === "maskrom" && !canFlashFromMaskrom ? "请先加载 Loader" : undefined
-                }
-                onClick={() => void prepare("flash")}
-              >
-                <Zap size={16} />
-                开始烧录…
-              </button>
-            </section>}
-          </div>
+          <FlashWorkspace
+            device={device} multipleDevices={multipleDevices} scanning={scanning}
+            refresh={() => void scan(true)} loadingLoader={shortKind === "loader"}
+            loadLoader={() => void loadLoader()} firmware={firmware} archive={archive}
+            archiveOpen={archiveOpen} changeArchiveOpen={setArchiveOpen}
+            selectArchiveMember={selectArchiveMember} browserFile={browserFile}
+            address={address} addressError={flashAddressError} changeAddress={setAddress}
+            inspecting={inspecting} dragging={dragging} changeDragging={setDragging}
+            dropFile={(files) => {
+              if (files.length !== 1) fail("一次请拖入一个固件文件。");
+              else void runLocalActivity(() => acceptBrowserFile(files[0]));
+            }}
+            chooseFirmware={() => void chooseFirmware()} clearFirmware={clearFirmware}
+            busy={busy} reading={reading} ready={ready} canFlashFromMaskrom={canFlashFromMaskrom}
+            showTaskStatus={showTaskStatus} reboot={prefs.reboot}
+            changeReboot={(value) => {
+              try { savePreferences({ reboot: value }); }
+              catch (error) { fail(errorText(error)); }
+            }}
+            prepareFlash={() => void prepareFlash()}
+          />
         )}
 
         {page === "partitions" && (
@@ -1751,8 +1460,8 @@ export default function App() {
                               <td>
                                 <div className="table-actions">
                                   <button
-                                    disabled={busy || !loaderMode}
-                                    onClick={() => void prepare("flash", p)}
+                                    disabled={busy || scanning || !loaderMode || !eventsReady}
+                                    onClick={() => void prepareFlash(p)}
                                   >
                                     <Upload size={14} />
                                     写入
@@ -1793,7 +1502,7 @@ export default function App() {
                     {device && !loaderMode && (
                       <button
                         className="button secondary"
-                        onClick={() => setPage("flash")}
+                        onClick={() => changePage("flash")}
                       >
                         加载 Loader
                         <ArrowRight size={14} />
@@ -1820,7 +1529,7 @@ export default function App() {
                           id,
                           enabled: true,
                           name: "镜像 " + id,
-                          address: "0x0",
+                          address: "",
                           file: null,
                         },
                       ]);
@@ -1889,6 +1598,8 @@ export default function App() {
                               className="address-input"
                               aria-label={row.name + " 起始扇区"}
                               value={row.address}
+                              placeholder="如 0x0"
+                              aria-invalid={!!row.address.trim() && lba(row.address) === null}
                               disabled={busy}
                               onChange={(e) =>
                                 changeRow(row.id, { address: e.target.value })
@@ -1898,13 +1609,16 @@ export default function App() {
                           <td>
                             <button
                               className="row-file"
-                              title={row.file?.path}
+                              title={row.file?.info ? row.file.path + " · " + describeFirmware(row.file.info) : undefined}
                               disabled={busy}
                               onClick={() => void chooseRowFile(row)}
                             >
                               <FolderOpen size={15} />
                               <span>{row.file?.name || "选择文件…"}</span>
                             </button>
+                            {row.file?.info?.kind === "sparse" && (
+                              <small className="subtle">展开 {size(imageWriteSize(row.file.info))}</small>
+                            )}
                           </td>
                           <td>
                             <button
@@ -1927,6 +1641,7 @@ export default function App() {
                   </table>
                 </div>
                 <div className="address-actions">
+                  {addressPlan.error && <p className="subtle">{addressPlan.error}</p>}
                   <button
                     className="button primary"
                     title={
@@ -1937,9 +1652,9 @@ export default function App() {
                           : undefined
                     }
                     disabled={
-                      (!native && !demo) || !device || !loaderMode || busy || !addressReady
+                      (!native && !demo) || !device || !loaderMode || busy || scanning || !eventsReady || !addressPlan.writes
                     }
-                    onClick={prepareAddressWrite}
+                    onClick={() => void prepareAddressWrite()}
                   >
                     <Upload size={15} />
                     执行写入…
@@ -1967,14 +1682,16 @@ export default function App() {
                     "Flash 信息",
                     "Chip 信息",
                     "Capability",
-                    "测试设备",
+                    "检测就绪",
                     "当前存储",
                   ].map((title) => (
                     <button
                       key={title}
                       className="button secondary"
                       title={
-                        (!native && !demo) || !loaderMode ? unsupportedTitle : undefined
+                        (!native && !demo) || !loaderMode
+                          ? unsupportedTitle
+                          : title === "检测就绪" ? "发送 TEST_UNIT_READY，检查设备是否就绪" : undefined
                       }
                       disabled={(!native && !demo) || !loaderMode || busy}
                       onClick={() => showInformation(title)}
@@ -2331,7 +2048,8 @@ export default function App() {
             {(picker.loader
               ? [loaderSample]
               : firmwareSamples.filter(
-                  (file) => !picker.kind || file.info?.kind === picker.kind,
+                  (file) => !picker.kind || (picker.kind === "image"
+                    ? isAddressImage(file.info) : file.info?.kind === "rkfw"),
                 )
             ).map((file) => (
               <button
@@ -2355,9 +2073,7 @@ export default function App() {
                         ? file.archive.kind === "stream"
                           ? "单镜像压缩文件"
                           : "多文件压缩包"
-                        : file.info?.kind === "rkfw"
-                          ? "Rockchip 固件"
-                          : "磁盘镜像"}
+                        : file.info ? describeFirmware(file.info) : "磁盘镜像"}
                   </small>
                 </span>
                 <small>{size(file.size)}</small>
@@ -2368,73 +2084,10 @@ export default function App() {
         </Modal>
       )}
       {pending && (
-        <Modal
-          title={pending.label + "？"}
+        <OperationConfirmation pending={pending} canConfirm={canConfirm(pending)}
           close={() => setPending(null)}
-          footer={
-            <>
-              <button
-                className="button secondary"
-                onClick={() => setPending(null)}
-              >
-                取消
-              </button>
-              <button
-                className={
-                  "button " +
-                  (pending.request.kind === "erase" ? "danger" : "primary")
-                }
-                disabled={
-                  devices.length !== 1 || !devices.some(
-                    (d) => d.id === pending.target.id &&
-                      (d.mode === "loader" || (d.mode === "maskrom" && pending.allowMaskrom)),
-                  )
-                }
-                onClick={() => {
-                  const selected = pending;
-                  setPending(null);
-                  void submit(selected.request, selected.options);
-                }}
-              >
-                确认{pending.label}
-                <ArrowRight size={15} />
-              </button>
-            </>
-          }
-        >
-          <div className="confirm-target">
-            <Cpu size={25} />
-            <div>
-              <strong>{deviceDisplayName(pending.target)}</strong>
-              <small>{pending.target.connection}</small>
-            </div>
-            <span className="mode-badge">{modeLabel(pending.target.mode)}</span>
-          </div>
-          <dl className="confirm-details">
-            {pending.file && (
-              <div>
-                <dt>文件</dt>
-                <dd className="break-path">{shortFileLabel(pending.file)}</dd>
-              </div>
-            )}
-            <div>
-              <dt>范围</dt>
-              <dd>{pending.detail}</dd>
-            </div>
-          </dl>
-          {pending.request.kind === "flash" && <p className="confirm-options">
-            {pending.request.reboot ? "完成后重启" : "完成后保持连接"}
-          </p>}
-          {pending.warnings?.map((warning, i) => <p className="field-error" key={i}>{warning}</p>)}
-          <div className="confirm-warning">
-            <TriangleAlert size={17} />
-            <p>
-              目标范围内的数据将被
-              {pending.request.kind === "erase" ? "擦除" : "覆盖"}
-              ，此操作无法撤销。
-            </p>
-          </div>
-        </Modal>
+          confirm={confirmPending}
+        />
       )}
       {settingsOpen && (
         <PreferencesDialog

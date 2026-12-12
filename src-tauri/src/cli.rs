@@ -1,3 +1,4 @@
+mod device;
 mod flash;
 mod update;
 
@@ -18,11 +19,17 @@ const HELP: &str = "rkdevcli [--help | --version]
   scan                          List RockUSB devices as JSON
   chip-info                     Read Loader chip information as JSON
   flash-info                    Read Loader flash information as JSON
+  ready (td)                    Check Loader readiness as JSON
+  capabilities                  Read Loader capabilities as JSON
+  storage-info                  Read the current Loader storage medium as JSON
   inspect FILE                  Inspect a firmware image or archive as JSON
   unpack FILE OUTPUT_DIR        Extract RKFW/RKAF into a new child directory
   update [--check | --output-dir DIR | --install]
                                 Check for, download or install a verified CLI update
+  loader FILE --device ID --allow-device-write
+                                Download a MiniLoader to RAM from Maskrom (alias: db)
   flash FILE --device ID --allow-flash [--start-sector LBA | --partition NAME] [--reboot]
+                                Write RKFW/RKAF, RAW or Android sparse images
   serve --state-dir DIRECTORY [--allow-flash]
   maintenance [--allow-device-write] COMMAND
 
@@ -82,11 +89,29 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("ready" | "td") => loader_query(
+            args,
+            "ready",
+            "Check Loader readiness as JSON using Test Unit Ready (alias: td). Exits nonzero if not ready.",
+            "testDevice",
+        ),
+        Some("capabilities") => loader_query(
+            args,
+            "capabilities",
+            "Read Loader capabilities as JSON.",
+            "capability",
+        ),
+        Some("storage-info") => loader_query(
+            args,
+            "storage-info",
+            "Read the current Loader storage medium as JSON.",
+            "currentStorage",
+        ),
         Some("inspect") => {
             if let Some([path]) = positional(
                 args,
                 "inspect FILE",
-                "Inspect RKFW, RKAF, RAW, MiniLoader or a supported image archive as JSON, without USB.",
+                "Inspect RKFW, RKAF, RAW, Android sparse, MiniLoader or a supported image archive as JSON, without USB.",
             )? {
                 inspect(&path)?;
             }
@@ -103,6 +128,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             Ok(())
         }
         Some("update") => update::run(args),
+        Some("loader" | "db") => device::run_loader(args),
         Some("flash") => flash::run(args),
         Some("maintenance") => maintenance::run_as("rkdevcli maintenance", args),
         Some("serve") => {
@@ -186,6 +212,27 @@ async fn single_loader_session() -> Result<usb::Session, String> {
         ));
     };
     advanced::open_loader_session(target).await
+}
+
+fn loader_query(
+    args: impl Iterator<Item = OsString>,
+    command: &str,
+    description: &str,
+    query: &str,
+) -> Result<(), String> {
+    let help = format!("{description} Connect exactly one RockUSB device in Loader mode.");
+    if positional::<0>(args, command, &help)?.is_some() {
+        run_async(async {
+            let mut session = single_loader_session().await?;
+            let result = advanced::query_session(&mut session, query).await?;
+            print_json(&result)?;
+            if result.ready == Some(false) {
+                return Err("Loader responded but is not ready".into());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn input_file(path: &str) -> Result<(), String> {

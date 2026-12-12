@@ -20,7 +20,8 @@ export interface FirmwareInfo {
   path: string;
   name: string;
   size: number;
-  kind: "rkfw" | "raw" | "loader";
+  expandedSize?: number | null;
+  kind: "rkfw" | "raw" | "sparse" | "loader";
   hasEmbeddedLoader: boolean;
   model: string | null;
   manufacturer: string | null;
@@ -34,14 +35,16 @@ export interface OperationRequest {
   kind: OperationKind;
   firmwarePath: string | null;
   outputPath: string | null;
-  startSector: number;
+  startSector: number | null;
   sectors: number | null;
   reboot: boolean;
   confirmed: boolean;
   writes?: { name: string; path: string; startSector: number }[];
   archiveMember?: string;
   partitionName?: string;
+  expectedPlan?: string;
 }
+export interface FlashPreview { summary: string; token: string; }
 export interface OperationEvent {
   jobId: string;
   status: "running" | "completed" | "failed" | "cancelled";
@@ -106,5 +109,5 @@ export interface McpStorageState {
 }
 
 export type DeviceQuery = "flashId" | "flashInfo" | "chipInfo" | "capability" | "testDevice" | "currentStorage";
-export interface DeviceReport { title: string; values: [string, string][]; currentStorage?: string; }
+export interface DeviceReport { title: string; values: [string, string][]; currentStorage?: string; ready?: boolean; }
 export interface ArchiveInfo { path: string; format: "zip" | "gzip" | "xz" | "bzip2"; entries: { name: string; size: number | null }[]; }

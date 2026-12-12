@@ -34,16 +34,22 @@ use tauri::{AppHandle, Manager, State};
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-async fn scan_devices(state: State<'_, Arc<Backend>>) -> Result<Vec<DeviceInfo>, String> {
-    scan(&state).await
+async fn scan_devices(
+    state: State<'_, Arc<Backend>>,
+    refresh: Option<bool>,
+) -> Result<Vec<DeviceInfo>, String> {
+    scan(&state, refresh.unwrap_or(false)).await
 }
 
-async fn scan(backend: &Backend) -> Result<Vec<DeviceInfo>, String> {
+async fn scan(backend: &Backend, refresh: bool) -> Result<Vec<DeviceInfo>, String> {
     let _gate = backend
         .usb_gate
         .clone()
         .try_lock_owned()
         .map_err(|_| "设备任务运行中，扫描已暂停")?;
+    if refresh {
+        backend.invalidate_scan();
+    }
     let mut targets = usb::targets().await?;
     let connected_ids: Vec<_> = targets
         .iter()
@@ -51,14 +57,25 @@ async fn scan(backend: &Backend) -> Result<Vec<DeviceInfo>, String> {
         .collect();
     let rebooting_ids = backend.rebooting_device_ids(&connected_ids).await;
     targets.retain(|target| !rebooting_ids.contains(&target.info.id));
-    probe_targets(targets).await
+    let devices = probe_with_cache(targets, Some(backend)).await?;
+    backend.retain_probes(&devices);
+    Ok(devices)
 }
 
+#[cfg(feature = "headless-cli")]
 async fn probe_targets(targets: Vec<usb::Target>) -> Result<Vec<DeviceInfo>, String> {
+    probe_with_cache(targets, None).await
+}
+
+async fn probe_with_cache(
+    targets: Vec<usb::Target>,
+    cache: Option<&Backend>,
+) -> Result<Vec<DeviceInfo>, String> {
     let mut devices = Vec::new();
     for mut target in targets {
         usb::detect_handoff(&mut target).await;
-        if target.info.mode == "loader" {
+        if target.info.mode == "loader" && !cache.is_some_and(|c| c.cached_probe(&mut target.info))
+        {
             // These values enrich the device list; unsupported metadata
             // commands should not hide the device or hold the scan gate for
             // a regular transfer timeout. Drop the session on a failed read.
@@ -72,6 +89,9 @@ async fn probe_targets(targets: Vec<usb::Target>) -> Result<Vec<DeviceInfo>, Str
                 },
             )
             .await;
+            if let Some(cache) = cache {
+                cache.remember_probe(&target.info);
+            }
         }
         devices.push(target.info);
     }
@@ -114,6 +134,12 @@ async fn partitions(backend: &Backend, device_id: &str) -> Result<Vec<PartitionI
     }
     let mut session = usb::Session::open(&target).await?;
     usb::partitions(&mut session).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn preview_flash(request: OperationRequest) -> Result<jobs::FlashPreview, String> {
+    jobs::preview_flash(request).await
 }
 
 #[cfg(feature = "desktop")]
@@ -233,6 +259,7 @@ pub fn run() {
             inspect_firmware,
             inspect_archive,
             read_partitions,
+            preview_flash,
             start_operation,
             cancel_operation,
             get_history,

@@ -85,6 +85,41 @@ pub fn parse_device_primary(
     Ok(Some(partitions))
 }
 
+/// Validate a write target from the primary metadata alone. A backup GPT
+/// may be inaccessible or describe the disk before it was resized.
+pub(crate) fn parse_device_for_write(
+    metadata: &[u8; DEVICE_PRIMARY_BYTES],
+    capacity: u64,
+) -> Result<Option<Vec<PartitionInfo>>, String> {
+    let mbr = &metadata[..SECTOR_SIZE];
+    let bytes = &metadata[SECTOR_SIZE..2 * SECTOR_SIZE];
+    if !bytes.starts_with(b"EFI PART") {
+        if mbr[510..512] == [0x55, 0xaa]
+            && mbr[446..510].chunks_exact(16).any(|entry| entry[4] == 0xee)
+        {
+            return Err(
+                "Protective MBR is present but the primary GPT signature is missing".into(),
+            );
+        }
+        return Ok(None);
+    }
+
+    let header = read_header(bytes)?;
+    if header.table_lba != 2 || header.table_bytes > TABLE_SIZE {
+        return Err("Primary GPT entry array is not within the 34-sector Rockchip layout".into());
+    }
+    // Protect both the current disk tail and the declared backup location,
+    // even if the disk was resized or the entry array uses fewer sectors.
+    let disk_tail_start = capacity.saturating_sub(TABLE_SECTORS + 1);
+    let declared_backup_start = header.alternate_lba.saturating_sub(TABLE_SECTORS);
+    if header.first_usable < DEVICE_PRIMARY_SECTORS
+        || header.last_usable >= disk_tail_start.min(declared_backup_start)
+    {
+        return Err("GPT usable range overlaps its metadata or exceeds the device capacity".into());
+    }
+    parse_entries(&header, &metadata[2 * SECTOR_SIZE..]).map(Some)
+}
+
 /// Rebuild a Rockchip 67-sector metadata image for the actual target capacity.
 /// The source primary must be internally valid; the supplied backup is replaced.
 #[cfg(feature = "maintenance-cli")]
@@ -155,15 +190,20 @@ fn update_header_checksum(header: &mut [u8]) {
     write_u32(header, 16, checksum);
 }
 
-#[cfg(any(test, feature = "maintenance-cli"))]
 struct Header {
-    #[cfg(feature = "maintenance-cli")]
+    alternate_lba: u64,
     table_lba: u64,
     table_bytes: usize,
     entry_size: usize,
     first_usable: u64,
     last_usable: u64,
     table_crc: u32,
+}
+
+impl Header {
+    fn table_sectors(&self) -> u64 {
+        self.table_bytes.div_ceil(SECTOR_SIZE) as u64
+    }
 }
 
 #[cfg(any(test, feature = "maintenance-cli"))]
@@ -173,6 +213,10 @@ fn parse(
     capacity_sectors: u64,
 ) -> Result<Vec<PartitionInfo>, String> {
     let header = validate_header(header, capacity_sectors)?;
+    parse_entries(&header, entries)
+}
+
+fn parse_entries(header: &Header, entries: &[u8]) -> Result<Vec<PartitionInfo>, String> {
     let entries = entries
         .get(..header.table_bytes)
         .ok_or("GPT partition entry array is truncated")?;
@@ -235,6 +279,22 @@ fn validate_header(bytes: &[u8], capacity: u64) -> Result<Header, String> {
     if capacity < 68 {
         return Err("Device is too small for a 512-byte-sector GPT".into());
     }
+    let header = read_header(bytes)?;
+    if header.alternate_lba != capacity - 1 {
+        return Err("Primary GPT header locations do not match the device capacity".into());
+    }
+    let reserved_sectors = header.table_sectors().max(TABLE_SECTORS);
+    let minimum_first = reserved_sectors + 2;
+    let maximum_last = capacity
+        .checked_sub(reserved_sectors + 2)
+        .ok_or("GPT entry array does not fit on this device")?;
+    if header.first_usable < minimum_first || header.last_usable > maximum_last {
+        return Err("GPT usable range overlaps its metadata or exceeds the device capacity".into());
+    }
+    Ok(header)
+}
+
+fn read_header(bytes: &[u8]) -> Result<Header, String> {
     let bytes = bytes
         .get(..SECTOR_SIZE)
         .ok_or("GPT header sector is truncated")?;
@@ -256,10 +316,8 @@ fn validate_header(bytes: &[u8], capacity: u64) -> Result<Header, String> {
     if crc32(&checked) != read_u32(bytes, 16) {
         return Err("GPT header CRC32 does not match".into());
     }
-    let current_lba = read_u64(bytes, 24);
-    let alternate_lba = read_u64(bytes, 32);
-    if current_lba != 1 || alternate_lba != capacity - 1 {
-        return Err("Primary GPT header locations do not match the device capacity".into());
+    if read_u64(bytes, 24) != 1 {
+        return Err("Primary GPT header must be at LBA 1".into());
     }
     if bytes[56..72].iter().all(|byte| *byte == 0) {
         return Err("GPT disk UUID is zero".into());
@@ -275,36 +333,28 @@ fn validate_header(bytes: &[u8], capacity: u64) -> Result<Header, String> {
                 .into(),
         );
     }
-    let table_bytes = count * entry_size;
-    let table_sectors = (table_bytes as u64 + SECTOR_SIZE as u64 - 1) / SECTOR_SIZE as u64;
-    let reserved_sectors = table_sectors.max(TABLE_SECTORS);
-    let first_usable = read_u64(bytes, 40);
-    let last_usable = read_u64(bytes, 48);
-    let minimum_first = reserved_sectors + 2;
-    let maximum_last = capacity
-        .checked_sub(reserved_sectors + 2)
-        .ok_or("GPT entry array does not fit on this device")?;
-    if first_usable < minimum_first || last_usable > maximum_last || first_usable > last_usable {
+    let header = Header {
+        alternate_lba: read_u64(bytes, 32),
+        table_lba: read_u64(bytes, 72),
+        table_bytes: count * entry_size,
+        entry_size,
+        first_usable: read_u64(bytes, 40),
+        last_usable: read_u64(bytes, 48),
+        table_crc: read_u32(bytes, 88),
+    };
+    if header.first_usable > header.last_usable {
         return Err("GPT usable range overlaps its metadata or exceeds the device capacity".into());
     }
-    let table_lba = read_u64(bytes, 72);
-    let table_end = table_lba
-        .checked_add(table_sectors)
+    let table_end = header
+        .table_lba
+        .checked_add(header.table_sectors())
         .ok_or("GPT entry array location overflows")?;
-    if table_lba < 2 || table_end > first_usable {
+    if header.table_lba < 2 || table_end > header.first_usable {
         return Err(
             "GPT partition entry array overlaps a header, partition space, or disk boundary".into(),
         );
     }
-    Ok(Header {
-        #[cfg(feature = "maintenance-cli")]
-        table_lba,
-        table_bytes,
-        entry_size,
-        first_usable,
-        last_usable,
-        table_crc: read_u32(bytes, 88),
-    })
+    Ok(header)
 }
 
 struct ParameterPartition {

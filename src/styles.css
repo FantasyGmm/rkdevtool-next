@@ -1221,6 +1221,18 @@ tr:last-child td {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.confirm-scope,
+.confirm-plan {
+  white-space: pre-wrap;
+}
+.confirm-plan {
+  max-height: min(250px, 38dvh);
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--faint);
+}
 .confirm-warning {
   display: flex;
   align-items: flex-start;
@@ -1529,6 +1541,13 @@ tr:last-child td {
   color: var(--muted);
   padding: 0 16px 13px;
 }
+.flash-preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  color: var(--accent);
+}
 .archive-contents {
   margin: 0 16px 12px;
   border: 1px solid var(--line);
@@ -1686,6 +1705,13 @@ input[type="radio"] {
   gap: 12px;
   padding: 12px 16px;
   border-top: 1px solid var(--line);
+}
+.address-actions > p {
+  margin-right: auto;
+  white-space: normal;
+}
+.address-actions > button {
+  flex-shrink: 0;
 }
 .tool-group {
   display: grid;

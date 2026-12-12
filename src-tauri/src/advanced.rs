@@ -1,5 +1,4 @@
-//! Read-only diagnostics and explicit storage selection using rockusb's public
-//! protocol operations. No CLI process, guessed command, or synthetic device data.
+//! Read-only RockUSB diagnostics and explicit storage selection.
 use crate::{state::Backend, usb};
 use rockusb::{operation, protocol::StorageIndex};
 use serde::Serialize;
@@ -13,6 +12,8 @@ use tauri::State;
 pub struct QueryReport {
     pub title: String,
     pub values: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
     #[serde(rename = "currentStorage", skip_serializing_if = "Option::is_none")]
     pub current_storage: Option<String>,
 }
@@ -20,6 +21,7 @@ pub struct QueryReport {
 fn report(title: &str, values: Vec<(&str, String)>) -> QueryReport {
     QueryReport {
         title: title.into(),
+        ready: None,
         current_storage: None,
         values: values.into_iter().map(|(k, v)| (k.into(), v)).collect(),
     }
@@ -143,6 +145,13 @@ pub async fn read_query(
         return Err("设备任务运行中，暂不能查询设备".into());
     }
     let mut session = resolve_loader_session(device_id).await?;
+    query_session(&mut session, query).await
+}
+
+pub(crate) async fn query_session(
+    session: &mut usb::Session,
+    query: &str,
+) -> Result<QueryReport, String> {
     match query {
         "flashId" => {
             let id = session.execute(operation::flash_id()).await?;
@@ -150,8 +159,8 @@ pub async fn read_query(
             // in rockusb 0.4. Debug preserves all five returned numeric bytes.
             Ok(report("Flash ID", vec![("设备响应", format!("{id:?}"))]))
         }
-        "flashInfo" => read_flash_info(&mut session).await,
-        "chipInfo" => read_chip_info(&mut session).await,
+        "flashInfo" => read_flash_info(session).await,
+        "chipInfo" => read_chip_info(session).await,
         "capability" => {
             let cap = session.execute(operation::capability()).await?;
             Ok(report(
@@ -172,15 +181,16 @@ pub async fn read_query(
         }
         "testDevice" => {
             let started = Instant::now();
-            let chip = session.chip_info().await?;
-            Ok(report(
-                "设备连接测试",
+            let ready = session.test_unit_ready().await?;
+            let mut result = report(
+                "设备就绪测试",
                 vec![
-                    ("结果", "连接正常".into()),
+                    ("结果", if ready { "已就绪" } else { "未就绪" }.into()),
                     ("耗时（毫秒）", started.elapsed().as_millis().to_string()),
-                    ("Chip ID", hex(chip.inner())),
                 ],
-            ))
+            );
+            result.ready = Some(ready);
+            Ok(result)
         }
         "currentStorage" => {
             let storage = session.execute(operation::storage()).await?;
@@ -188,7 +198,7 @@ pub async fn read_query(
             result.current_storage = Some(storage.to_string());
             Ok(result)
         }
-        _ => unreachable!("query validated before opening USB"),
+        _ => Err("不支持的设备查询".into()),
     }
 }
 
@@ -224,6 +234,7 @@ pub fn reserve_storage_change(
     if backend.is_busy() {
         return Err("设备任务运行中，禁止切换存储".into());
     }
+    backend.invalidate_scan();
     Ok(gate)
 }
 

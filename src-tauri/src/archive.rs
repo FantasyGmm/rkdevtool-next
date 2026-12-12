@@ -38,9 +38,6 @@ fn open(path: &str) -> Result<(File, Metadata, PathBuf), String> {
     let path = Path::new(path).canonicalize().map_err(err)?;
     let file = File::open(&path).map_err(err)?;
     let meta = file.metadata().map_err(err)?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EXTRACTED_BYTES {
-        return Err("Archive must be a nonempty regular file no larger than 128 GiB".into());
-    }
     Ok((file, meta, path))
 }
 pub(crate) fn unchanged(before: &Metadata, after: &Metadata) -> Result<(), String> {
@@ -149,7 +146,12 @@ fn zip_index_limits(file: &mut File) -> Result<(), String> {
     file.seek(SeekFrom::Start(0)).map_err(err)?;
     Ok(())
 }
-fn inspect_open(file: &mut File, path: &Path) -> Result<ArchiveInfo, String> {
+pub(crate) fn inspect_open(file: &mut File, path: &Path) -> Result<ArchiveInfo, String> {
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EXTRACTED_BYTES {
+        return Err("Archive must be a nonempty regular file no larger than 128 GiB".into());
+    }
+    file.rewind().map_err(err)?;
     let kind = format(file)?;
     let entries = if kind == "zip" {
         zip_index_limits(file)?;
@@ -237,8 +239,20 @@ fn copy_bounded(
     }
     Ok(total)
 }
-pub fn extract_selected(
+#[cfg(test)]
+fn extract_selected(
     path: &str,
+    member: &str,
+    max_bytes: u64,
+    on_chunk: impl FnMut(u64) -> Result<(), String>,
+) -> Result<ExtractedImage, String> {
+    let (mut file, _, canonical) = open(path)?;
+    extract_open(&mut file, &canonical, member, max_bytes, on_chunk)
+}
+
+pub(crate) fn extract_open(
+    file: &mut File,
+    canonical: &Path,
     member: &str,
     max_bytes: u64,
     mut on_chunk: impl FnMut(u64) -> Result<(), String>,
@@ -248,8 +262,8 @@ pub fn extract_selected(
     if limit == 0 {
         return Err("Extraction quota is zero".into());
     }
-    let (mut file, before, canonical) = open(path)?;
-    let info = inspect_open(&mut file, &canonical)?;
+    let before = file.metadata().map_err(err)?;
+    let info = inspect_open(file, canonical)?;
     let selected = info
         .entries
         .iter()
@@ -271,7 +285,7 @@ pub fn extract_selected(
         .map_err(err)?;
     match info.format.as_str() {
         "zip" => {
-            let mut zip = zip::ZipArchive::new(&mut file).map_err(err)?;
+            let mut zip = zip::ZipArchive::new(&mut *file).map_err(err)?;
             let mut input = zip.by_name(member).map_err(err)?;
             let actual = copy_bounded(&mut input, &mut output, limit, &mut on_chunk)?;
             if Some(actual) != selected.size {
@@ -280,7 +294,7 @@ pub fn extract_selected(
         }
         "gzip" => {
             copy_bounded(
-                &mut flate2::read::MultiGzDecoder::new(&mut file),
+                &mut flate2::read::MultiGzDecoder::new(&mut *file),
                 &mut output,
                 limit,
                 &mut on_chunk,
@@ -293,7 +307,7 @@ pub fn extract_selected(
             )
             .map_err(err)?;
             copy_bounded(
-                &mut xz2::read::XzDecoder::new_stream(&mut file, stream),
+                &mut xz2::read::XzDecoder::new_stream(&mut *file, stream),
                 &mut output,
                 limit,
                 &mut on_chunk,
@@ -301,7 +315,7 @@ pub fn extract_selected(
         }
         "bzip2" => {
             copy_bounded(
-                &mut bzip2::read::MultiBzDecoder::new(&mut file),
+                &mut bzip2::read::MultiBzDecoder::new(&mut *file),
                 &mut output,
                 limit,
                 &mut on_chunk,
@@ -312,7 +326,7 @@ pub fn extract_selected(
     output.sync_all().map_err(err)?;
     drop(output);
     unchanged(&before, &file.metadata().map_err(err)?)?;
-    unchanged(&before, &std::fs::metadata(&canonical).map_err(err)?)?;
+    unchanged(&before, &std::fs::metadata(canonical).map_err(err)?)?;
     on_chunk(0)?;
     Ok(ExtractedImage {
         _directory: directory,

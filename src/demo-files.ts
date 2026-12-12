@@ -1,7 +1,7 @@
-import { exampleFirmware } from "./bridge";
+import { examplePackage } from "./bridge";
 import type { FirmwareInfo } from "./types";
 
-export type ArchiveEntry = { name: string; size: number };
+export type ArchiveEntry = { name: string; size: number; info?: FirmwareInfo };
 export type ArchiveSelection = {
   path: string;
   name: string;
@@ -30,6 +30,11 @@ const raw = (path: string, bytes: number): FirmwareInfo => ({
   partitions: [],
   warnings: [],
 });
+const sparse: FirmwareInfo = {
+  ...raw("/demo/android-sparse.img", 943718400),
+  kind: "sparse",
+  expandedSize: 2147483648,
+};
 export const loaderSample: PickedFile = {
   path: "/demo/MiniLoaderAll.bin",
   name: "MiniLoaderAll.bin",
@@ -43,11 +48,17 @@ export const firmwareSamples: PickedFile[] = [
     info: raw("/demo/debian.img", 4294967296),
   },
   {
+    path: sparse.path,
+    name: sparse.name,
+    size: sparse.size,
+    info: sparse,
+  },
+  {
     path: "/demo/update.img",
     name: "update.img",
     size: 3875536896,
     info: {
-      ...exampleFirmware,
+      ...examplePackage,
       path: "/demo/update.img",
       name: "update.img",
       kind: "rkfw",
@@ -80,6 +91,8 @@ export const firmwareSamples: PickedFile[] = [
       entries: [
         { name: "images/debian.img", size: 4294967296 },
         { name: "images/recovery.img", size: 100663296 },
+        { name: "images/android-sparse.img", size: sparse.size, info: sparse },
+        { name: "images/update.img", size: examplePackage.size, info: examplePackage },
         { name: "README.txt", size: 2048 },
         { name: "checksums.sha256", size: 256 },
       ],
@@ -93,7 +106,7 @@ export const isArchive = (path: string) =>
   /\.(xz|gz|bz2|zip|7z|tar|tgz|tbz2|txz|zst|zstd|lz4|lzma|rar)$/i.test(path);
 export const imageFromArchive = (archive: ArchiveSelection, name: string) => {
   const entry = archive.entries.find((item) => item.name === name);
-  return entry && /\.img$/i.test(entry.name)
-    ? raw(`${archive.path} › ${entry.name}`, entry.size)
-    : null;
+  if (!entry || !/\.img$/i.test(entry.name)) return null;
+  const path = `${archive.path} › ${entry.name}`;
+  return entry.info ? { ...entry.info, path, name: entry.name } : raw(path, entry.size);
 };

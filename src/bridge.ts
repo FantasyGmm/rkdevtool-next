@@ -8,6 +8,7 @@ import type {
   DeviceReport,
   ArchiveInfo,
   FirmwareInfo,
+  FlashPreview,
   HistoryEntry,
   McpSettingsDraft,
   McpStatus,
@@ -30,7 +31,7 @@ const requireDesktopUpdater = () => {
   if (!native) throw new Error("应用更新仅在桌面版可用");
 };
 
-export const exampleFirmware: FirmwareInfo = {
+export const examplePackage: FirmwareInfo = {
   path: "/demo/OrangePi_5_RK3588S_Android12.img",
   name: "OrangePi_5_RK3588S_Android12.img",
   size: 3875536896,
@@ -46,18 +47,22 @@ export const exampleFirmware: FirmwareInfo = {
   ],
   warnings: [],
 };
-const examplePartitions = exampleFirmware.partitions;
-if (demo && preview.get("image") === "raw") {
-  Object.assign(exampleFirmware, {
-    path: "/demo/rockchip-debian.img",
-    name: "rockchip-debian.img",
-    kind: "raw",
-    hasEmbeddedLoader: false,
-    model: null,
-    manufacturer: null,
-    partitions: [],
-  });
-}
+const examplePartitions = examplePackage.partitions;
+const exampleImageKind = demo ? preview.get("image") : null;
+export const exampleFirmware: FirmwareInfo = exampleImageKind === "raw" || exampleImageKind === "sparse"
+  ? {
+      path: exampleImageKind === "raw" ? "/demo/rockchip-debian.img" : "/demo/android-sparse.img",
+      name: exampleImageKind === "raw" ? "rockchip-debian.img" : "android-sparse.img",
+      size: exampleImageKind === "raw" ? 3875536896 : 943718400,
+      expandedSize: exampleImageKind === "sparse" ? 2147483648 : undefined,
+      kind: exampleImageKind,
+      hasEmbeddedLoader: false,
+      model: null,
+      manufacturer: null,
+      partitions: [],
+      warnings: [],
+    }
+  : examplePackage;
 const exampleDevice: DeviceInfo = {
   id: "demo-rk3588",
   name: "Rockchip USB 设备",
@@ -84,6 +89,7 @@ export type DemoTaskOptions = {
   archive?: boolean;
   embeddedLoader?: boolean;
   stages?: string[];
+  bytesTotal?: number;
 };
 const demoHistory: (HistoryEntry & { label?: string })[] = [];
 const operationStage = (kind: OperationRequest["kind"]) =>
@@ -161,9 +167,9 @@ export const api = {
     if (!native) throw new Error("固件解包需要桌面应用");
     return invoke("start_unpack", { request: { path, outputDir } });
   },
-  async scan(): Promise<DeviceInfo[]> {
+  async scan(refresh = false): Promise<DeviceInfo[]> {
     return native
-      ? invoke("scan_devices")
+      ? invoke("scan_devices", { refresh })
       : demo && preview.get("device") !== "none"
         ? [{ ...exampleDevice }]
         : [];
@@ -191,6 +197,9 @@ export const api = {
   async start(request: OperationRequest): Promise<string> {
     if (native) return invoke("start_operation", { request });
     return startDemoWorkflow(request);
+  },
+  async previewFlash(request: OperationRequest): Promise<FlashPreview> {
+    return invoke("preview_flash", { request });
   },
   async cancel(jobId: string) {
     if (native) return invoke<void>("cancel_operation", { jobId });
@@ -338,9 +347,9 @@ export async function startDemoWorkflow(
         ? 307200
         : request.kind === "reboot" || request.kind === "maskrom"
           ? null
-          : request.sectors
+          : options.bytesTotal ?? (request.sectors
             ? request.sectors * 512
-            : exampleFirmware.size;
+            : exampleFirmware.expandedSize ?? exampleFirmware.size);
     const event: OperationEvent = {
       jobId: id,
       status: failed ? "failed" : done ? "completed" : "running",

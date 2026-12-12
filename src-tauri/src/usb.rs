@@ -1,12 +1,15 @@
 //! RockUSB's sans-I/O protocol over nusb or the official Windows driver.
 use crate::model::DeviceInfo;
-use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient};
 use nusb::{DeviceInfo as UsbInfo, Endpoint, Interface};
+use nusb::{
+    descriptors::{ConfigurationDescriptor, InterfaceDescriptor, TransferType},
+    transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient},
+};
 use rockusb::{
     operation::{self, OperationSteps, UsbStep},
     protocol::{
-        COMMAND_BLOCK_BYTES, COMMAND_STATUS_BYTES, ChipInfo, CommandBlock, CommandStatus,
-        FlashInfo, ResetOpcode, Status,
+        COMMAND_BLOCK_BYTES, COMMAND_STATUS_BYTES, ChipInfo, CommandBlock, CommandCode,
+        CommandStatus, Direction, FlashInfo, ResetOpcode, Status,
     },
 };
 use std::{
@@ -38,6 +41,59 @@ pub struct Target {
 fn is_rockusb_candidate(class: u8, subclass: u8, protocol: u8) -> bool {
     // ADB is also vendor-specific and has two bulk endpoints.
     class == 0xff && (subclass, protocol) != (0x42, 0x01)
+}
+
+struct RockusbPipes {
+    interface: u8,
+    alternate: u8,
+    input: u8,
+    output: u8,
+}
+
+fn bulk_pipes(alt: &InterfaceDescriptor<'_>) -> Option<RockusbPipes> {
+    let input = alt.endpoints().find(|e| {
+        e.direction() == nusb::transfer::Direction::In && e.transfer_type() == TransferType::Bulk
+    })?;
+    let output = alt.endpoints().find(|e| {
+        e.direction() == nusb::transfer::Direction::Out && e.transfer_type() == TransferType::Bulk
+    })?;
+    Some(RockusbPipes {
+        interface: alt.interface_number(),
+        alternate: alt.alternate_setting(),
+        input: input.address(),
+        output: output.address(),
+    })
+}
+
+fn rockusb_pipes(config: &ConfigurationDescriptor<'_>, known_loader: bool) -> Option<RockusbPipes> {
+    // Match rkdeveloptool's RockUSB class, subclass and protocol (not USB MSC).
+    config
+        .interface_alt_settings()
+        .find_map(|alt| match (alt.class(), alt.subclass(), alt.protocol()) {
+            (0xff, 0x06, 0x05) => bulk_pipes(&alt),
+            _ => None,
+        })
+        .or_else(|| {
+            // Keep the vendor-class fallback for recognized Loaders only,
+            // and never use it to pick an interface on a composite device.
+            if !known_loader || config.num_interfaces() != 1 {
+                return None;
+            }
+            let mut interfaces = config.interfaces();
+            let interface = interfaces.next()?;
+            if interfaces.next().is_some() {
+                return None;
+            }
+            let mut candidates = interface.alt_settings().filter_map(|alt| {
+                if is_rockusb_candidate(alt.class(), alt.subclass(), alt.protocol()) {
+                    bulk_pipes(&alt)
+                } else {
+                    None
+                }
+            });
+            let pipes = candidates.next()?;
+            candidates.next().is_none().then_some(pipes)
+        })
 }
 
 #[cfg(windows)]
@@ -277,59 +333,47 @@ impl Session {
             )
         })?;
         // macOS does not automatically select a configuration for every
-        // vendor-class device. Select only the descriptor's first configuration.
-        if device.active_configuration().is_err() {
+        // vendor-class device. Check its first configuration before setting it.
+        let (config, configuration_to_set) = if let Ok(config) = device.active_configuration() {
+            (config, None)
+        } else {
             let config = device.configurations().next().ok_or("设备没有 USB 配置")?;
+            let value = config.configuration_value();
+            (config, Some(value))
+        };
+        let pipes = rockusb_pipes(&config, target.info.mode == "loader")
+            .ok_or("未找到 RockUSB 双向批量接口；该设备可能不是烧录模式")?;
+        if let Some(value) = configuration_to_set {
             device
-                .set_configuration(config.configuration_value())
+                .set_configuration(value)
                 .await
                 .map_err(|e| format!("无法配置 USB 设备：{e}"))?;
         }
-        let config = device
-            .active_configuration()
-            .map_err(|e| format!("无法读取 USB 配置：{e}"))?;
-        for alt in config.interface_alt_settings() {
-            // RockUSB uses a vendor-class interface with bulk IN and OUT.
-            if !is_rockusb_candidate(alt.class(), alt.subclass(), alt.protocol()) {
-                continue;
-            }
-            let input = alt.endpoints().find(|e| {
-                e.direction() == nusb::transfer::Direction::In
-                    && e.transfer_type() == nusb::descriptors::TransferType::Bulk
-            });
-            let output = alt.endpoints().find(|e| {
-                e.direction() == nusb::transfer::Direction::Out
-                    && e.transfer_type() == nusb::descriptors::TransferType::Bulk
-            });
-            if let (Some(input), Some(output)) = (input, output) {
-                let interface = device
-                    .claim_interface(alt.interface_number())
-                    .await
-                    .map_err(|e| format!("无法独占 RockUSB 接口：{e}"))?;
-                if alt.alternate_setting() != 0 {
-                    interface
-                        .set_alt_setting(alt.alternate_setting())
-                        .await
-                        .map_err(|e| format!("无法选择 USB 接口：{e}"))?;
-                }
-                let input = interface
-                    .endpoint::<Bulk, In>(input.address())
-                    .map_err(|e| e.to_string())?;
-                let output = interface
-                    .endpoint::<Bulk, Out>(output.address())
-                    .map_err(|e| e.to_string())?;
-                return Ok(Self {
-                    device_id: target.info.id.clone(),
-                    transport: Transport::Nusb(NusbTransport {
-                        _device: device.clone(),
-                        interface,
-                        input,
-                        output,
-                    }),
-                });
-            }
+        let interface = device
+            .claim_interface(pipes.interface)
+            .await
+            .map_err(|e| format!("无法独占 RockUSB 接口：{e}"))?;
+        if pipes.alternate != 0 {
+            interface
+                .set_alt_setting(pipes.alternate)
+                .await
+                .map_err(|e| format!("无法选择 USB 接口：{e}"))?;
         }
-        Err("未找到 RockUSB 双向批量接口；该设备可能不是烧录模式".into())
+        let input = interface
+            .endpoint::<Bulk, In>(pipes.input)
+            .map_err(|e| e.to_string())?;
+        let output = interface
+            .endpoint::<Bulk, Out>(pipes.output)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            device_id: target.info.id.clone(),
+            transport: Transport::Nusb(NusbTransport {
+                _device: device,
+                interface,
+                input,
+                output,
+            }),
+        })
     }
 
     pub async fn execute<O, T>(&mut self, op: O) -> Result<T, String>
@@ -460,6 +504,35 @@ impl Session {
             .into_result()
             .map(Buffer::into_vec)
             .map_err(|e| format!("USB 读取失败：{e}"))
+    }
+
+    pub(crate) async fn test_unit_ready(&mut self) -> Result<bool, String> {
+        // rockusb 0.4 exposes the opcode but not a CBW constructor. Like
+        // rkdeveloptool, use a six-byte IN CDB with no data or subcommand.
+        let tag = uuid::Uuid::new_v4().as_fields().0;
+        let mut cbw = [0; COMMAND_BLOCK_BYTES];
+        cbw[..4].copy_from_slice(b"USBC");
+        cbw[4..8].copy_from_slice(&tag.to_be_bytes());
+        cbw[12] = Direction::In.into();
+        cbw[14] = 6;
+        cbw[15] = CommandCode::TestUnitReady.into();
+        self.bulk_out(&cbw)
+            .await
+            .map_err(|e| format!("发送 TEST_UNIT_READY 失败：{e}"))?;
+        let mut csw = [0; COMMAND_STATUS_BYTES];
+        self.bulk_in(&mut csw)
+            .await
+            .map_err(|e| format!("读取 TEST_UNIT_READY 状态失败：{e}"))?;
+        let status = CommandStatus::from_bytes(&csw)
+            .map_err(|e| format!("TEST_UNIT_READY 响应状态无效：{e}"))?;
+        if status.tag != tag {
+            return Err("TEST_UNIT_READY 响应标签不匹配".into());
+        }
+        match status.status {
+            Status::SUCCESS => Ok(true),
+            // A valid status 1 is explicitly "not ready" for this command.
+            Status::FAILED => Ok(false),
+        }
     }
 
     pub async fn flash_info(&mut self) -> Result<FlashInfo, String> {

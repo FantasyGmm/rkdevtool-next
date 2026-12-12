@@ -49,9 +49,6 @@ export async function inspectBrowserFirmware(file: File): Promise<FirmwareInfo> 
   if (archive) {
     throw new Error("这是压缩包或归档文件。浏览器预览不解压或列出归档内容，请先在本地解压，再拖入 .img / .bin 固件。");
   }
-  if (matches(prefix, [0x3a, 0xff, 0x26, 0xed])) {
-    throw new Error("这是 Android sparse 镜像，请先转换为 RAW 镜像；浏览器预览不执行转换。");
-  }
   if (/^(qcow|qcow2|vmdk|vdi|vhd|vhdx|sparseimage)$/.test(extension)
     || ascii(prefix, "QFI\xfb") || ascii(prefix, "KDMV")
     || ascii(prefix, "# Disk DescriptorFile") || ascii(prefix, "sprs")
@@ -60,11 +57,24 @@ export async function inspectBrowserFirmware(file: File): Promise<FirmwareInfo> 
   }
 
   let kind: FirmwareInfo["kind"] = "raw";
+  let expandedSize: number | undefined;
   const warnings = [
     "浏览器轻量识别：仅读取最多 4 KiB 文件头；未进行完整容器校验、CRC / 签名验证或解包，识别结果不代表固件可安全烧录。",
     "browser-file/ 是浏览器文件的显示标识，不是本机路径。浏览器预览不会连接 USB 或执行烧录；实际操作需在桌面版重新选择并校验文件。",
   ];
-  if (ascii(prefix, "RKFW")) {
+  if (matches(prefix, [0x3a, 0xff, 0x26, 0xed])) {
+    if (prefix.length < 28) throw new Error("Android sparse 文件头不完整。");
+    const header = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+    const blockSize = header.getUint32(12, true);
+    expandedSize = blockSize * header.getUint32(16, true);
+    if (header.getUint16(4, true) !== 1 || header.getUint16(8, true) < 28 ||
+      header.getUint16(8, true) > file.size || header.getUint16(10, true) < 12 ||
+      blockSize % 4 !== 0 || expandedSize <= 0 || !Number.isSafeInteger(expandedSize)) {
+      throw new Error("Android sparse 文件头无效，无法识别展开大小。");
+    }
+    kind = "sparse";
+    warnings.push("展开大小来自 Android sparse 文件头，未校验数据块。");
+  } else if (ascii(prefix, "RKFW")) {
     kind = "rkfw";
     warnings.push("检测到 RKFW 文件头；尚未解析内部 Loader、分区、机型或厂商信息。");
   } else if (ascii(prefix, "RKAF")) {
@@ -81,6 +91,7 @@ export async function inspectBrowserFirmware(file: File): Promise<FirmwareInfo> 
     path: browserFirmwarePath(file),
     name: file.name,
     size: file.size,
+    expandedSize,
     kind,
     hasEmbeddedLoader: false,
     model: null,

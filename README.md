@@ -66,9 +66,11 @@ Windows 使用当前用户的 NSIS 安装器；macOS 替换已安装的可写 `.
 ## 开始烧录
 
 1. 按开发板文档进入 **Maskrom / Loader**，将 USB 数据线接到板卡的 OTG / Device 接口。
-2. 在「烧录」页选择整包固件或 RAW 镜像。带内置 Loader 的 RKFW 整包可从 **Maskrom** 直接烧录。
-3. RAW、独立 RKAF 和未检查内容的压缩包不能从 Maskrom 直接烧录。先点击「加载 Loader」，选择与板卡匹配的 Loader；开始写入前，等设备以 **Loader** 模式重新出现。
-4. 核对设备与写入范围。单个分区镜像可在「分区」页选择目标分区写入；RAW 镜像也可按指定 LBA 写入。选择是否「完成后重启」，确认后开始烧录。
+2. 在「烧录」页选择整包固件、RAW 或 Android sparse v1 镜像。带内置 Loader 的 RKFW 整包可从 **Maskrom** 直接烧录。
+3. RAW、sparse、独立 RKAF 和未检查内容的压缩包不能从桌面 Maskrom 直接烧录。先点击「加载 Loader」，选择与板卡匹配的 Loader；开始写入前，等设备以 **Loader** 模式重新出现。
+4. RAW / sparse 需选择目标分区，或明确填写起始 LBA（包括 0）。压缩包成员留空地址只接受整包，填写地址只接受 RAW / sparse，解压后会复核。核对确认框中的设备、写入范围和重启选项，再开始烧录。
+
+**Android sparse：** 检查文件时显示源文件和展开大小。实际烧录按展开后的扇区范围检查容量、分区边界和批量重叠；空洞写零。批量写入或整包中的所有 sparse 分区都将在首次写盘前展开到临时文件，并检查块结构及镜像提供的 CRC。请为展开后的镜像预留临时磁盘空间。解包 RKFW/RKAF 时仍按原样导出成员。
 
 **Loader 下载状态：** 独立 RAM Loader 下载按 RockUSB 命令序列完成判定，末尾等待 1 秒；不要求额外读取 ChipInfo 或确认 Loader 已接管。若要继续烧录，等设备以 Loader 模式重新出现即可。从 Maskrom 启动整包 RKFW 时，实际写入前需要 Loader 重连；设备已处于 Loader 模式时无需额外重连。整包 RKFW 仅支持 eMMC / SD。
 
@@ -76,9 +78,9 @@ Windows 使用当前用户的 NSIS 安装器；macOS 替换已安装的可写 `.
 
 ## 主要功能
 
-- **设备识别**：自动扫描 USB、区分 Maskrom / Loader，并识别 Loader 下载后的同端口重连。
+- **设备识别**：自动扫描 USB、区分 Maskrom / Loader，并识别 Loader 下载后的同端口重连。自动扫描复用同一次连接的芯片和容量信息；手动刷新会重新查询。写入前独立读取设备容量。
 - **芯片与存储信息**：显示原始 Chip ID、已识别的芯片型号、容量、Flash 信息与 Loader 能力。未知 Chip ID 保留原始值，不通过 USB PID 猜型号。
-- **固件烧录**：RKFW / RKAF 容器解析、RAW 镜像、写入范围检查及固件 CRC 校验。
+- **固件烧录**：RKFW / RKAF 容器解析、RAW 和 Android sparse 镜像、写入范围检查及固件 CRC 校验。
 - **分区管理**：读取 GPT、分区写入、分区备份与擦除、整机备份、按地址写入。
 - **高级工具**：读取设备信息、重启、进入 Maskrom、切换存储、按扇区 / 分区 / 全部存储擦除。
 - **本地文件处理**：原生解包 RKFW / RKAF；支持 ZIP、gzip、xz、bzip2 压缩镜像处理。
@@ -96,7 +98,7 @@ mkdir -p ./output
 ./rkdevcli unpack update.img ./output
 ```
 
-`scan` 将设备列表输出为 JSON。`inspect` 不访问 USB，将 RKFW/RKAF、RAW、MiniLoader 或 ZIP/gzip/xz/bzip2 中可用的镜像信息输出为 JSON。`unpack` 只解包 RKFW/RKAF：在已存在的 `./output` 下新建子目录，不覆盖文件，并输出新目录路径。
+`scan` 将设备列表输出为 JSON。`inspect` 不访问 USB，将 RKFW/RKAF、RAW、Android sparse、MiniLoader 或 ZIP/gzip/xz/bzip2 中可用的镜像信息输出为 JSON。sparse 的 `size` 是文件长度，`expandedSize` 是展开字节数。`unpack` 只解包 RKFW/RKAF：在已存在的 `./output` 下新建子目录，不覆盖文件，并输出新目录路径。
 
 **更新 CLI：** 只在显式运行 `update` 时联网，不访问设备。
 
@@ -114,9 +116,22 @@ mkdir -p ./output
 ```bash
 ./rkdevcli chip-info
 ./rkdevcli flash-info
+./rkdevcli ready          # 别名 td；单独发送 TEST_UNIT_READY
+./rkdevcli capabilities   # Loader 支持的命令
+./rkdevcli storage-info   # 当前活动的存储介质
 ```
 
 `chip-info` 返回原始 Chip ID 和可识别的型号；`flash-info` 返回容量、扇区数、块大小和原始响应。各自只发送对应的只读查询，输出与桌面「高级工具」相同的报告（JSON）；失败时直接显示错误，不重试。
+
+需要从 **Maskrom** 单独加载 RAM Loader 时，先用 `scan` 核对设备，确认文件适配该板卡，再显式授权。命令别名是 `db`，与持久化写入 IDB 的 `maintenance ul` 不同。
+
+```bash
+device_id='从 scan 结果复制的 Maskrom 设备 id'
+./rkdevcli loader MiniLoaderAll.bin --device "$device_id" --allow-device-write
+./rkdevcli scan
+```
+
+下载成功只表示传输完成。等设备以 Loader 模式出现后，重新取当前的设备 ID。`ready` 可独立查询就绪状态，不作为烧录的强制前置步骤。设备响应但未就绪时输出 `ready: false` 并以非零状态退出，便于脚本判断。
 
 从 v0.1.9 升级时，将脚本、快捷方式和 MCP 启动命令里的 `rkdevtool-next-cli` 改为 `rkdevcli`。命令参数和已生成的 MCP 客户端配置不变。
 
@@ -126,12 +141,12 @@ mkdir -p ./output
 device_id='从 scan 结果复制的 id'
 # RKFW/RKAF 整包：按包内布局写入
 ./rkdevcli flash update.img --device "$device_id" --allow-flash
-# RAW：明确指定起始 LBA（512 字节扇区）或 GPT 分区名
+# RAW / Android sparse：明确指定起始 LBA（十进制或 0x 十六进制，512 字节扇区）或 GPT 分区名
 ./rkdevcli flash disk.img --device "$device_id" --start-sector 0 --allow-flash
 ./rkdevcli flash boot.img --device "$device_id" --partition boot --allow-flash
 ```
 
-RAW 和独立 RKAF 需要设备已进入 Loader；直接烧录压缩包前须先提取镜像。只有加 `--reboot` 才会在成功后重启。按 Ctrl+C 会请求在安全边界停止，已写入的数据不会回滚；请等命令退出再断开设备。
+RAW、sparse 和独立 RKAF 需要设备已进入 Loader；独立 CLI 烧录压缩包前须先提取镜像。只有加 `--reboot` 才会在成功后重启。按 Ctrl+C 会请求在安全边界停止，已写入的数据不会回滚；请等命令退出再断开设备。
 
 ## 连接本机 MCP 客户端
 
@@ -157,12 +172,14 @@ macOS 和 Windows 上，MCP 写操作优先于本地文件选择：如果正在�
 | --- | --- |
 | 枚举设备、读 GPT 和 Loader 诊断 | `scan_devices`、`read_partitions`、`query_device` |
 | 检查固件或压缩包、解包 RKFW/RKAF | `inspect_firmware`、`inspect_archive`、`start_unpack` |
-| 烧录整包、RAW、压缩包成员、分区和批量地址；备份、擦除、加载 Loader、重启或进入 Maskrom | `start_operation` |
+| 烧录整包、RAW、sparse、压缩包成员、分区和批量地址；备份、擦除、加载 Loader、重启或进入 Maskrom | `start_operation` |
 | 切换活动存储介质 | `switch_storage`（切换后重新读取 GPT） |
 | 查询进度、取消、查看历史和任务日志 | `get_operation`、`cancel_operation`、`get_history`、`get_logs`、`export_logs` |
 | 查看程序和后端版本 | `get_runtime_info` |
 
 扇区单位为 512 字节。分区操作传入 GPT 返回的名称、起始扇区和扇区数；整机备份从 LBA 0 开始，扇区数为设备字节容量除以 512。烧录默认不自动重启。
+
+**MCP 烧录参数变更：** RAW 和 sparse 必须传入 `startSector`，从盘头写入也要显式传 `0`。RKFW/RKAF 整包请省略 `startSector`；压缩包成员按同一规则处理。批量请求使用 `writes`，每项单独给出起始扇区，不再另传顶层地址。
 
 ### Codex 桌面还未注册服务器
 
@@ -197,7 +214,8 @@ cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
 
 - Loader 和固件必须与实际开发板匹配，可用操作随 Loader 能力而异。独立 RAM Loader 下载会下发有效容器项，不会因「仅用于 Flash」标记而拒绝；但不保证受保护或签名 Loader 能启动。持久化 IDB 写入会拒绝这类 Loader。
 - RKFW 整包写入面向能确定 IDB / GPT 布局的 **eMMC / SD**。加密、NAND 或无法安全规划的布局会被拒绝；不要将 RKFW 容器强行作为 RAW 写入。
-- 分区管理以 **GPT 主表** 为基础，只读取首 34 个扇区，不校验备份 GPT；不猜测未知分区表或烧录地址。操作前核对布局，避免在外部工具改表后沿用旧列表。
+- 分区列表按 **GPT 主表** 兼容读取。按分区写入或擦除前，重新读取首 34 个扇区，校验主表头、分区项 CRC、可用范围、重叠和目标分区信息，不要求读取备份 GPT。整包和维护命令写 GPT 时先写备表、再写主表。
+- 擦除按逻辑扇区执行。确认是 eMMC 的全盘擦除每批最多 16 MiB，局部擦除及其他介质每批最多 128 KiB。UBI/UBIFS 和需要物理擦块、坏块映射的 NAND 镜像不能直接写入。
 - 压缩文件支持 ZIP / gzip / xz / bzip2；不支持 7z、zstd、tar。
 - USB3 切换、清空序列号、安全模式检测和设备串口日志暂未开放。
 - Windows 使用瑞芯微官方驱动在 RK3308 Loader 上验证了设备扫描、芯片信息、Flash 容量和 GPT 读取；本次真机验证不含烧录或擦除。macOS 真机调试使用 RK3576。

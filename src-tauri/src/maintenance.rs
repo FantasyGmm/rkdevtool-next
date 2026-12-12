@@ -1,9 +1,10 @@
 //! Opt-in terminal maintenance. Uses the native RockUSB session, not a child
 //! process or the desktop/MCP command registries.
-mod sparse;
 
 use crate::{
-    firmware, gpt, loader,
+    firmware, gpt,
+    jobs::write_lba_image,
+    loader,
     model::PartitionInfo,
     usb::{self, CHUNK_BYTES, Session},
 };
@@ -11,7 +12,7 @@ use rockusb::{operation, protocol::StorageIndex};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -85,7 +86,7 @@ pub(crate) fn run_as(
         }
         (Some("ppt"), []) => device_task(async {
             let mut session = open_session().await?;
-            let (kind, partitions) = partition_layout(&mut session, None).await?;
+            let (kind, partitions) = list_partitions(&mut session).await?;
             println!("{kind}\tSTART_LBA\tSECTORS");
             for part in partitions {
                 println!("{}\t{}\t{}", part.name, part.start_sector, part.sectors);
@@ -117,41 +118,13 @@ pub(crate) fn run_as(
                 let available = capacity
                     .checked_sub(start)
                     .ok_or("Start LBA is outside the device")?;
-                write_image(&mut session, start, available, Path::new(path)).await
+                write_lba_image(&mut session, start, available, Path::new(path)).await
             })
         }
         (Some("wlx"), [name, path]) => {
             require_write(allow_write)?;
             let name = name.to_str().ok_or("Partition name must be UTF-8")?;
-            device_task(async {
-                let (mut session, capacity) = open_device().await?;
-                let (kind, parts) = partition_layout(&mut session, Some(capacity)).await?;
-                let mut matches = parts.iter().filter(|part| {
-                    if kind == "PARM" {
-                        part.name.eq_ignore_ascii_case(name)
-                    } else {
-                        part.name == name
-                    }
-                });
-                let target = matches
-                    .next()
-                    .ok_or("Partition not found; use the name shown by ppt")?;
-                if matches.next().is_some() {
-                    return Err(format!("Partition name is ambiguous: {name}"));
-                }
-                check_range(target.start_sector, target.sectors, capacity)?;
-                if kind == "GPT" && target.start_sector < gpt::DEVICE_PRIMARY_SECTORS {
-                    return Err("Selected partition overlaps the primary GPT sectors".into());
-                }
-                ensure_no_overlap(&parts, target.start_sector, target.sectors, Some(target))?;
-                write_image(
-                    &mut session,
-                    target.start_sector,
-                    target.sectors,
-                    Path::new(path),
-                )
-                .await
-            })
+            device_task(write_partition(name, Path::new(path)))
         }
         (Some("gpt"), [path]) => {
             require_write(allow_write)?;
@@ -239,66 +212,55 @@ async fn legacy_block(session: &mut Session) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn partition_layout(
+async fn list_partitions(
     session: &mut Session,
-    capacity: Option<u64>,
 ) -> Result<(&'static str, Vec<PartitionInfo>), String> {
     if let Some(partitions) = usb::primary_partitions(session).await? {
         return Ok(("GPT", partitions));
     }
     let legacy = firmware::LegacyLayout::from_device(&legacy_block(session).await?)?;
-    let capacity = if capacity.is_none() && legacy.has_grow() {
+    let capacity = if legacy.has_grow() {
         Some(session.capacity().await?)
     } else {
-        capacity
+        None
     };
     Ok(("PARM", legacy.partitions(capacity)?))
 }
 
-async fn write_image(
-    session: &mut Session,
-    start: u64,
-    available: u64,
-    path: &Path,
-) -> Result<(), String> {
-    let (mut file, mut size) = input(path)?;
-    let mut prefix = vec![0; size.min(SECTOR as u64) as usize];
-    file.read_exact(&mut prefix).map_err(io_error)?;
-    file.rewind().map_err(io_error)?;
-    if prefix.starts_with(&sparse::MAGIC) {
-        (file, size) = sparse::expand(&mut file, size, available * SECTOR as u64)?;
-        prefix.resize(SECTOR, 0);
-        file.read_exact(&mut prefix).map_err(io_error)?;
-        file.rewind().map_err(io_error)?;
-    }
-    if prefix.starts_with(b"UBI#") {
-        return Err(
-            "UBI/NAND images require erase-block and bad-block handling; not supported".into(),
-        );
-    }
-    if [b"RKFW", b"RKAF", b"BOOT", b"LDR "]
+async fn write_partition(name: &str, path: &Path) -> Result<(), String> {
+    let (mut session, capacity) = open_device().await?;
+    let mut metadata = [0; gpt::DEVICE_PRIMARY_BYTES];
+    session.read(0, &mut metadata).await?;
+    let (parts, parm_sectors) = match gpt::parse_device_for_write(&metadata, capacity)? {
+        Some(parts) => (parts, None),
+        None => {
+            let block = legacy_block(&mut session).await?;
+            let parts = firmware::LegacyLayout::from_device(&block)?.partitions(Some(capacity))?;
+            let text_len = u32::from_le_bytes(block[4..8].try_into().unwrap()) as usize;
+            // The parser checked the length. Reserve the text and room for an
+            // optional CRC, not the entire 512-sector read window.
+            let occupied = (8 + text_len + 4).min(block.len());
+            (parts, Some(occupied.div_ceil(SECTOR) as u64))
+        }
+    };
+    let target = parts
         .iter()
-        .any(|magic| prefix.starts_with(*magic))
-    {
-        return Err("A firmware or loader container must not be written as a RAW image".into());
+        .find(|part| {
+            if parm_sectors.is_some() {
+                part.name.eq_ignore_ascii_case(name)
+            } else {
+                part.name == name
+            }
+        })
+        .ok_or("Partition not found; use the name shown by ppt")?;
+    check_range(target.start_sector, target.sectors, capacity)?;
+    if parm_sectors.is_some_and(|sectors| {
+        target.start_sector < PARAM_LBA + sectors
+            && PARAM_LBA < target.start_sector + target.sectors
+    }) {
+        return Err("Selected partition overlaps the legacy PARM block".into());
     }
-    firmware::reject_encoded_image(&prefix)?;
-    if size.div_ceil(SECTOR as u64) > available {
-        return Err("Image exceeds the target range".into());
-    }
-    let mut bytes = vec![0; CHUNK_BYTES];
-    let mut done = 0;
-    while done < size {
-        let len = (size - done).min(CHUNK_BYTES as u64) as usize;
-        let data = &mut bytes[..len.next_multiple_of(SECTOR)];
-        data.fill(0);
-        file.read_exact(&mut data[..len]).map_err(|error| {
-            format!("Read image: {error}; previous chunks may already be written")
-        })?;
-        write_lba(session, start + done / SECTOR as u64, data).await?;
-        done += len as u64;
-    }
-    Ok(())
+    write_lba_image(&mut session, target.start_sector, target.sectors, path).await
 }
 
 async fn write_gpt(path: &Path) -> Result<(), String> {
@@ -316,8 +278,15 @@ async fn write_gpt(path: &Path) -> Result<(), String> {
             .map_err(|_| "Expected GPT parameter text or a valid GPT image")?;
         gpt::build(parameter, capacity)?
     };
-    write_lba(&mut session, 0, &disk.primary).await?;
-    write_lba(&mut session, capacity - 33, &disk.backup).await
+    let backup_lba = capacity - (disk.backup.len() / SECTOR) as u64;
+    write_lba(&mut session, backup_lba, &disk.backup)
+        .await
+        .map_err(|error| {
+            format!("Backup GPT write failed; primary GPT was not attempted: {error}")
+        })?;
+    write_lba(&mut session, 0, &disk.primary)
+        .await
+        .map_err(|error| format!("Primary GPT write failed after backup GPT was written: {error}"))
 }
 
 async fn write_parameter(path: &Path) -> Result<(), String> {
@@ -337,12 +306,12 @@ async fn write_parameter(path: &Path) -> Result<(), String> {
     check_range(PARAM_LBA, sector_count, capacity)?;
     let partitions =
         firmware::LegacyLayout::from_parameter(parameter)?.partitions(Some(capacity))?;
-    ensure_no_overlap(&partitions, PARAM_LBA, sector_count, None)?;
+    ensure_no_overlap(&partitions, PARAM_LBA, sector_count)?;
     let previous = legacy_block(&mut session).await?;
     if previous.starts_with(b"PARM") {
         let partitions =
             firmware::LegacyLayout::from_device(&previous)?.partitions(Some(capacity))?;
-        ensure_no_overlap(&partitions, PARAM_LBA, sector_count, None)?;
+        ensure_no_overlap(&partitions, PARAM_LBA, sector_count)?;
     } else if previous[..block.len()].iter().any(|&b| b != 0) {
         return Err("The target PARM sectors contain unrecognized data; no write performed".into());
     }
@@ -364,16 +333,8 @@ async fn write_loader(path: &Path) -> Result<(), String> {
     write_lba(&mut session, write.sector, &write.data).await
 }
 
-fn ensure_no_overlap(
-    parts: &[PartitionInfo],
-    start: u64,
-    sectors: u64,
-    except: Option<&PartitionInfo>,
-) -> Result<(), String> {
+fn ensure_no_overlap(parts: &[PartitionInfo], start: u64, sectors: u64) -> Result<(), String> {
     for part in parts {
-        if except.is_some_and(|target| std::ptr::eq(part, target)) {
-            continue;
-        }
         if start < part.start_sector.saturating_add(part.sectors)
             && part.start_sector < start + sectors
         {

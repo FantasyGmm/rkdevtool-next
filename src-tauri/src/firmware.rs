@@ -10,6 +10,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+mod sparse;
+pub(crate) use sparse::expand_sparse;
+
 const RKFW_HEADER_SIZE: u64 = 102;
 const RKAF_HEADER_SIZE: u64 = 2048;
 const RKAF_PART_SIZE: usize = 112;
@@ -42,7 +45,10 @@ pub struct Package {
 pub struct Part {
     pub name: String,
     pub offset: u64,
+    /// Length of the original member in the archive.
     pub size: u64,
+    /// Length written to the partition when the member is Android sparse.
+    pub expanded_size: Option<u64>,
     pub start_sector: Option<u64>,
     /// None means a final grow partition, or the special `bootloader` member.
     pub sectors: Option<u64>,
@@ -69,6 +75,13 @@ pub fn inspect(path: &str) -> Result<Image, String> {
         .to_str()
         .ok_or("Firmware path is not valid UTF-8")?;
     let mut file = File::open(&canonical).map_err(|e| format!("Cannot open firmware: {e}"))?;
+    inspect_open(path, &mut file)
+}
+
+/// Inspect the same open handle the caller will use. The path is only used for
+/// display and the raw format's extension checks. The input position is not
+/// preserved; callers should seek to the payload before reading.
+pub(crate) fn inspect_open(path: &str, file: &mut File) -> Result<Image, String> {
     let metadata = file
         .metadata()
         .map_err(|e| format!("Cannot inspect firmware: {e}"))?;
@@ -76,16 +89,17 @@ pub fn inspect(path: &str) -> Result<Image, String> {
         return Err("Choose a nonempty regular firmware file".into());
     }
     let size = metadata.len();
-    let prefix = read_at(&mut file, 0, size.min(4096) as usize, size)?;
-    reject_encoded_image(&prefix)?;
+    let prefix = read_at(file, 0, size.min(4096) as usize, size)?;
+    let source_path = Path::new(path);
     let mut info = FirmwareInfo {
         path: path.to_owned(),
-        name: canonical
+        name: source_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("firmware")
             .to_owned(),
         size,
+        expanded_size: None,
         kind: "raw".into(),
         has_embedded_loader: false,
         model: None,
@@ -95,14 +109,14 @@ pub fn inspect(path: &str) -> Result<Image, String> {
     };
     let package = if prefix.starts_with(b"RKFW") {
         info.kind = "rkfw".into();
-        let (offset, length, loader_offset, loader_size, tail) = parse_rkfw(&mut file, size)?;
+        let (offset, length, loader_offset, loader_size, tail) = parse_rkfw(file, size)?;
         if tail >= SIGNED_TAIL_MIN {
             info.warnings.push(
                 "This image has a signature trailer; signature authenticity is not verified".into(),
             );
         }
         Some(parse_archive(
-            &mut file,
+            file,
             size,
             offset,
             Some(length),
@@ -115,7 +129,7 @@ pub fn inspect(path: &str) -> Result<Image, String> {
         info.warnings
             .push("Standalone RKAF archive: no RAM Loader is included".into());
         Some(parse_archive(
-            &mut file,
+            file,
             size,
             0,
             Some(size),
@@ -123,17 +137,35 @@ pub fn inspect(path: &str) -> Result<Image, String> {
             0,
             &mut info,
         )?)
-    } else if prefix.starts_with(b"BOOT") || prefix.starts_with(b"LDR ") {
-        inspect_loader(&mut file, size)?;
+    } else if is_loader(&prefix) {
+        inspect_loader(file, size)?;
         info.kind = "loader".into();
         None
+    } else if prefix.starts_with(&sparse::MAGIC) {
+        info.kind = "sparse".into();
+        info.expanded_size = Some(sparse::expanded_size(&prefix, size)?);
+        None
     } else {
+        reject_encoded_image(file, &prefix, 0, size, size)?;
         // An unknown archive must not become a plausible raw write by extension.
-        let extension = canonical.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let extension = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
         let extension = extension.to_ascii_lowercase();
         if matches!(
             extension.as_str(),
-            "gz" | "gzip" | "tgz" | "xz" | "bz2" | "zip" | "zst" | "zstd" | "lz4" | "7z" | "tar"
+            "gz" | "gzip"
+                | "tgz"
+                | "xz"
+                | "bz2"
+                | "zip"
+                | "zst"
+                | "zstd"
+                | "lz4"
+                | "7z"
+                | "rar"
+                | "tar"
         ) {
             return Err("Compressed archives must be extracted before flashing".into());
         }
@@ -145,7 +177,7 @@ pub fn inspect(path: &str) -> Result<Image, String> {
                 "Virtual or sparse disk containers must be exported as raw disk images".into(),
             );
         }
-        inspect_raw(&mut file, &prefix, size, &mut info)?;
+        inspect_raw(file, &prefix, size, &mut info)?;
         None
     };
     info.has_embedded_loader = package.as_ref().is_some_and(|p| p.loader_offset.is_some());
@@ -369,8 +401,20 @@ fn parse_archive(
             member.size.min(512) as usize,
             file_size,
         )?;
-        reject_encoded_image(&prefix).map_err(|e| format!("RKAF member '{}': {e}", member.name))?;
-        let (start_sector, sectors) = if member.name == "bootloader" {
+        let bootloader = member.name == "bootloader";
+        let member_error = |e: String| format!("RKAF member '{}': {e}", member.name);
+        let expanded_size = if prefix.starts_with(&sparse::MAGIC) {
+            if bootloader {
+                return Err("RKAF bootloader cannot be an Android sparse image".into());
+            }
+            Some(sparse::expanded_size(&prefix, member.size).map_err(member_error)?)
+        } else {
+            reject_encoded_image(file, &prefix, member.offset, member.size, file_size)
+                .and_then(|()| reject_nested_rockchip(&prefix, bootloader))
+                .map_err(member_error)?;
+            None
+        };
+        let (start_sector, sectors) = if bootloader {
             (None, None)
         } else {
             let partition = layout
@@ -386,7 +430,7 @@ fn parse_archive(
                 let bytes = sectors
                     .checked_mul(DISK_SECTOR)
                     .ok_or("Partition size overflow")?;
-                if member.size > bytes {
+                if expanded_size.unwrap_or(member.size) > bytes {
                     return Err(format!(
                         "Image '{}' is larger than its target partition",
                         member.name
@@ -399,6 +443,7 @@ fn parse_archive(
             name: member.name.clone(),
             offset: member.offset,
             size: member.size,
+            expanded_size,
             start_sector,
             sectors,
         });
@@ -417,7 +462,7 @@ fn parse_archive(
                     parts
                         .iter()
                         .find(|p| p.name == partition.name)
-                        .map_or(0, |p| p.size)
+                        .map_or(0, |p| p.expanded_size.unwrap_or(p.size))
                 }),
             start_sector: Some(partition.start),
         })
@@ -880,11 +925,6 @@ fn inspect_raw(
         info.warnings
             .push("The final partial 512-byte sector will be zero-padded when writing".into());
     }
-    if file_size >= DISK_SECTOR
-        && read_at(file, file_size - DISK_SECTOR, 8, file_size)?.starts_with(b"conectix")
-    {
-        return Err("VHD containers must be exported as raw disk images before flashing".into());
-    }
     if has_gpt {
         inspect_gpt(file, file_size, info)?;
     } else if has_volume {
@@ -1050,34 +1090,74 @@ fn inspect_gpt(file: &mut File, file_size: u64, info: &mut FirmwareInfo) -> Resu
     Ok(())
 }
 
-pub(crate) fn reject_encoded_image(bytes: &[u8]) -> Result<(), String> {
-    if bytes.starts_with(&[0x3a, 0xff, 0x26, 0xed]) {
-        return Err("Android sparse images are not supported; convert to a raw image first".into());
+fn is_loader(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"BOOT") || bytes.starts_with(b"LDR ")
+}
+
+fn reject_nested_rockchip(bytes: &[u8], allow_loader: bool) -> Result<(), String> {
+    if bytes.starts_with(b"RKFW")
+        || bytes.starts_with(b"RKAF")
+        || (!allow_loader && is_loader(bytes))
+    {
+        return Err(
+            "A Rockchip firmware or loader container cannot be written as raw sectors".into(),
+        );
+    }
+    Ok(())
+}
+
+fn reject_encoded_image(
+    file: &mut File,
+    bytes: &[u8],
+    offset: u64,
+    size: u64,
+    file_size: u64,
+) -> Result<(), String> {
+    if bytes.starts_with(&sparse::MAGIC) {
+        return Err("Nested Android sparse images are not supported".into());
+    }
+    if bytes.starts_with(b"UBI#")
+        || bytes.starts_with(b"UBI!")
+        || bytes.starts_with(b"\x31\x18\x10\x06")
+    {
+        return Err("UBI/UBIFS images require NAND erase-block and bad-block handling".into());
     }
     if bytes.starts_with(&[0x1f, 0x8b])
         || bytes.starts_with(b"PK\x03\x04")
         || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
         || bytes.starts_with(b"BZh")
         || bytes.starts_with(b"\xfd7zXZ\0")
         || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
         || bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18])
         || bytes.starts_with(&[0x02, 0x21, 0x4c, 0x18])
+        || (matches!(bytes.first().copied(), Some(0x50..=0x5f))
+            && bytes.get(1..4) == Some(&[0x2a, 0x4d, 0x18][..]))
         || bytes.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || bytes.starts_with(b"Rar!\x1a\x07")
         || bytes.get(257..262) == Some(&b"ustar"[..])
     {
         return Err("Compressed archives must be extracted before flashing".into());
     }
     if bytes.starts_with(b"QFI\xfb")
         || bytes.starts_with(b"KDMV")
+        || bytes.starts_with(b"COWD")
         || bytes.starts_with(b"# Disk DescriptorFile")
         || bytes.starts_with(b"sprs")
         || bytes.starts_with(b"vhdxfile")
         || bytes.starts_with(b"<<< Oracle VM VirtualBox Disk Image >>>")
+        || bytes.get(64..68) == Some(&b"\x7f\x10\xda\xbe"[..])
     {
         return Err(
             "Virtual or sparse disk containers are not supported; export a raw disk image first"
                 .into(),
         );
+    }
+    let end = range_end(offset, size, file_size, "Image payload")?;
+    if bytes.starts_with(b"conectix")
+        || size >= DISK_SECTOR && read_at(file, end - DISK_SECTOR, 8, end)?.starts_with(b"conectix")
+    {
+        return Err("VHD containers must be exported as raw disk images before flashing".into());
     }
     Ok(())
 }
@@ -1238,7 +1318,10 @@ pub fn unpack(
     let canonical = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
     let mut source = File::open(&canonical).map_err(|e| e.to_string())?;
     let stamp = source.metadata().map_err(|e| e.to_string())?;
-    let image = inspect(canonical.to_str().ok_or("Firmware path is not UTF-8")?)?;
+    let image = inspect_open(
+        canonical.to_str().ok_or("Firmware path is not UTF-8")?,
+        &mut source,
+    )?;
     let package = image
         .package
         .ok_or("Local unpack requires an RKFW or RKAF container")?;

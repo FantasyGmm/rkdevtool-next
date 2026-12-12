@@ -1,6 +1,6 @@
 use crate::{
     host::Host,
-    model::{HistoryEntry, OperationEvent, OperationKind},
+    model::{DeviceInfo, HistoryEntry, OperationEvent, OperationKind},
 };
 #[cfg(feature = "desktop")]
 use chrono::Utc;
@@ -40,6 +40,9 @@ pub struct ActiveJob {
 
 pub struct Backend {
     pub usb_gate: Arc<AsyncMutex<()>>,
+    // Display-only metadata for the current USB enumeration. Never consulted
+    // when opening a session or checking a destructive operation.
+    scan_cache: Mutex<HashMap<String, (Instant, DeviceInfo)>>,
     // Local jobs need no USB gate. Reserve both entrances before replacing the desktop app.
     #[cfg(feature = "desktop")]
     pub job_admission: Arc<AsyncMutex<()>>,
@@ -78,6 +81,7 @@ impl Backend {
         history.truncate(HISTORY_LIMIT);
         Ok(Self {
             usb_gate: Arc::new(AsyncMutex::new(())),
+            scan_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "desktop")]
             job_admission: Arc::new(AsyncMutex::new(())),
             active: Mutex::new(None),
@@ -90,6 +94,44 @@ impl Backend {
 
     pub fn is_busy(&self) -> bool {
         self.active.lock().map(|j| j.is_some()).unwrap_or(true)
+    }
+
+    pub fn invalidate_scan(&self) {
+        if let Ok(mut cache) = self.scan_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn cached_probe(&self, info: &mut DeviceInfo) -> bool {
+        let Ok(cache) = self.scan_cache.lock() else {
+            return false;
+        };
+        let Some((at, cached)) = cache.get(&info.id) else {
+            return false;
+        };
+        // Back off after a transient probe failure instead of polling a
+        // loader with unsupported metadata commands every 2.5 seconds.
+        if (cached.capacity.is_none() || cached.chip.is_empty())
+            && at.elapsed() >= Duration::from_secs(30)
+        {
+            return false;
+        }
+        info.chip.clone_from(&cached.chip);
+        info.chip_model.clone_from(&cached.chip_model);
+        info.capacity = cached.capacity;
+        true
+    }
+
+    pub fn remember_probe(&self, info: &DeviceInfo) {
+        if let Ok(mut cache) = self.scan_cache.lock() {
+            cache.insert(info.id.clone(), (Instant::now(), info.clone()));
+        }
+    }
+
+    pub fn retain_probes(&self, devices: &[DeviceInfo]) {
+        if let Ok(mut cache) = self.scan_cache.lock() {
+            cache.retain(|id, _| devices.iter().any(|d| d.mode == "loader" && &d.id == id));
+        }
     }
 
     pub async fn expect_reboot_disconnect(&self, device_id: String) {
@@ -143,6 +185,9 @@ impl Backend {
             #[cfg(feature = "desktop")]
             origin: _origin,
         });
+        if entry.operation != OperationKind::Unpack {
+            self.invalidate_scan();
+        }
         Ok(())
     }
 
